@@ -1,5 +1,6 @@
 """Read integer exposures from the FITS primary array and IMAGE extensions."""
 
+import hashlib
 import io
 import re
 import struct
@@ -10,6 +11,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 
 BLOCK = 2880
+HALF_BLOCK = BLOCK // 2
 CARDS = BLOCK // 80
 STRUCTURAL = {"SIMPLE", "XTENSION", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2",
               "PCOUNT", "GCOUNT", "GROUPS", "BSCALE", "BZERO", "BLANK", "EXTNAME"}
@@ -908,3 +910,338 @@ class ObservationArchive:
                 self._journal = (JOURNAL_COMMITTED, sequence, entries)
                 self._sequence = sequence
         return None
+
+
+# ---------------------------------------------------------------------------
+# Priority downlink: XOR-coded packets over three lanes, per-HDU delivery
+# ---------------------------------------------------------------------------
+
+DOWNLINK_LANES = 3
+MAX_DOWNLINK_BLOCKS = 32
+PHASE_PRIORITY = 0
+PHASE_REST = 1
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _read_full_archive(source):
+    """Read and structurally validate one complete, in-range FITS archive."""
+    for attribute in ("read", "seek", "tell"):
+        if not callable(getattr(source, attribute, None)):
+            raise FitsError("source must support read/seek/tell")
+    if source.tell() != 0:
+        raise FitsError("source must be positioned at the start of the archive")
+
+    buf = bytearray()
+    while len(buf) <= MAX_DOWNLINK_BLOCKS * BLOCK:
+        chunk = source.read(MAX_DOWNLINK_BLOCKS * BLOCK + 1 - len(buf))
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            raise FitsError("source.read must return bytes")
+        buf.extend(chunk)
+        if len(buf) > MAX_DOWNLINK_BLOCKS * BLOCK:
+            raise FitsError("archive exceeds 32 FITS blocks")
+    if not buf:
+        raise FitsError("empty FITS archive")
+    if len(buf) % BLOCK:
+        raise FitsError("archive length must be a whole number of FITS blocks")
+    if not any(buf):
+        raise FitsError("archive contains no non-zero block")
+
+    # Reuse the profile parser: every HDU must be structurally valid and the
+    # stream must end exactly at the last HDU boundary.
+    view = io.BytesIO(bytes(buf))
+    entries = _scan_archive(view)
+    if not entries or view.tell() != len(buf):
+        raise FitsError("malformed or trailing data after the final HDU")
+
+    sizes = []
+    offset = 0
+    for info in entries:
+        # data_offset is the HDU's absolute data position; its start is the
+        # running offset, so header plus padded data gives the whole HDU span.
+        hdu_size = info.data_offset + info.padded_size - offset
+        sizes.append(hdu_size)
+        offset += hdu_size
+    if offset != len(buf):
+        raise FitsError("HDU spans do not cover the whole archive")
+    if any(hdu_size % BLOCK or hdu_size <= 0 for hdu_size in sizes):
+        raise FitsError("every HDU must occupy whole FITS blocks")
+    if (len(buf) // BLOCK) % 2:
+        raise FitsError(
+            "the archive must span an even number of FITS blocks so both "
+            "phase groups can occupy even block counts")
+    return bytes(buf), tuple(sizes)
+
+
+def _group_plan(group_bytes, phase, unit_offsets):
+    """Build one phase's three lanes with a [3,2] half-block XOR code.
+
+    The group is a stream of 1440-byte half-block units.  Lane 0 carries the
+    even units directly, lane 1 the odd units directly and lane 2 the XOR of
+    each consecutive unit pair.  Every HDU spans whole FITS blocks, hence an
+    even number of half-blocks, so each pair lies inside a single HDU and no
+    fragment ever crosses an HDU boundary.  Any two lanes reconstruct every
+    half-block, and each lane bills exactly half of the group's bytes.
+    """
+    unit_count = len(group_bytes) // HALF_BLOCK
+    if unit_count % 2:
+        raise FitsError("each phase must span an even number of FITS blocks")
+    units = [group_bytes[i * HALF_BLOCK:(i + 1) * HALF_BLOCK]
+             for i in range(unit_count)]
+
+    direct_slots = [[], [], []]
+    for pair in range(unit_count // 2):
+        left = 2 * pair
+        right = left + 1
+        for lane, position in ((0, left), (1, right)):
+            payload = units[position]
+            direct_slots[lane].append((
+                (phase, (unit_offsets[position],), HALF_BLOCK,
+                 hashlib.sha256(payload).hexdigest()),
+                payload))
+        offsets = (unit_offsets[left], unit_offsets[right])
+        payload = bytes(a ^ b for a, b in zip(units[left], units[right]))
+        direct_slots[2].append((
+            (phase, offsets, HALF_BLOCK,
+             hashlib.sha256(payload).hexdigest()),
+            payload))
+    return direct_slots
+
+
+def make_downlink(source, priority):
+    """Pack a complete FITS archive into three XOR-coded downlink lanes.
+
+    ``priority`` is the set of HDU indices sent in phase 0; every other HDU
+    goes to phase 1.  Returns ``(manifest, packets)`` where ``manifest`` is
+    ``(sizes, slots)`` and ``packets`` holds one ordered payload list per
+    lane.  Each lane's phase 0 and phase 1 traffic stays within half of the
+    corresponding group's original byte count, and any two complete lanes
+    reconstruct the whole archive byte for byte.
+    """
+    archive, sizes = _read_full_archive(source)
+    hdu_count = len(sizes)
+
+    try:
+        priority_indices = list(priority)
+    except TypeError as error:
+        raise FitsError("priority must be an iterable of HDU indices") from error
+    if not priority_indices:
+        raise FitsError("the priority group must be non-empty")
+    if any(not isinstance(index, int) or isinstance(index, bool)
+           for index in priority_indices):
+        raise FitsError("priority indices must be integers")
+    if len(set(priority_indices)) != len(priority_indices):
+        raise FitsError("priority indices must be distinct")
+    if any(not 0 <= index < hdu_count for index in priority_indices):
+        raise FitsError("priority index outside the archive's HDU range")
+    if len(priority_indices) == hdu_count:
+        raise FitsError("the non-priority group must be non-empty")
+    priority_set = set(priority_indices)
+
+    starts = []
+    cursor = 0
+    for hdu_size in sizes:
+        starts.append(cursor)
+        cursor += hdu_size
+
+    phase_bytes = [bytearray(), bytearray()]
+    # Absolute archive offset of each 1440-byte unit, in per-phase order.
+    phase_starts = [[], []]
+    for index, hdu_size in enumerate(sizes):
+        phase = PHASE_PRIORITY if index in priority_set else PHASE_REST
+        start = starts[index]
+        phase_bytes[phase].extend(archive[start:start + hdu_size])
+        phase_starts[phase].extend(
+            start + unit * HALF_BLOCK
+            for unit in range(hdu_size // HALF_BLOCK))
+
+    lane_slots = [[], [], []]
+    lane_packets = [[], [], []]
+    for phase in (PHASE_PRIORITY, PHASE_REST):
+        group = bytes(phase_bytes[phase])
+        if not group or len(group) % (2 * HALF_BLOCK):
+            raise FitsError(
+                "each phase group must span an even number of FITS blocks")
+        planned = _group_plan(group, phase, phase_starts[phase])
+        billed = [0, 0, 0]
+        for lane in range(DOWNLINK_LANES):
+            for slot, payload in planned[lane]:
+                lane_slots[lane].append(slot)
+                lane_packets[lane].append(payload)
+                billed[lane] += len(payload)
+        if any(bill > len(group) // 2 for bill in billed):
+            raise FitsError("lane payload exceeds the half-group budget")
+
+    manifest = (sizes, tuple(tuple(lane) for lane in lane_slots))
+    return manifest, [tuple(lane) for lane in lane_packets]
+
+
+class DownlinkReceiver:
+    """Reconstruct HDUs as soon as valid packets uniquely determine them.
+
+    Packets are XOR equations over the archive's 1440-byte half-blocks: each
+    accepted slot contributes one bit-mask equation per half-block it spans.
+    Independent equations are kept in echelon form over GF(2); an HDU is
+    deliverable exactly when each of its half-blocks lies in the equation
+    span.  Bad packets never enter the system and cannot retract a delivery.
+    """
+
+    def __init__(self, manifest):
+        self._sizes, self._slots = self._validate_manifest(manifest)
+        total_bytes = sum(self._sizes)
+        self._unit_count = total_bytes // HALF_BLOCK
+        self._hdu_units = []
+        cursor = 0
+        for hdu_size in self._sizes:
+            count = hdu_size // HALF_BLOCK
+            self._hdu_units.append((cursor, count))
+            cursor += count
+        # Keep the (size, digest) lookup per lane/slot; equations are derived
+        # directly from the manifest offsets at offer() time.
+        self._slot_terms = [
+            [(size, digest) for _, _, size, digest in lane]
+            for lane in self._slots
+        ]
+        # Echelon rows: mask bit j means the equation involves half-block j.
+        self._rows = []
+        self._seen = {}
+
+    def _validate_manifest(self, manifest):
+        if not isinstance(manifest, (tuple, list)) or len(manifest) != 2:
+            raise FitsError("manifest must be (sizes, slots)")
+        raw_sizes, raw_slots = manifest
+        if not isinstance(raw_sizes, (tuple, list)) or not raw_sizes:
+            raise FitsError("manifest sizes must be a non-empty sequence")
+        sizes = tuple(raw_sizes)
+        if any(not isinstance(size, int) or size <= 0 or size % BLOCK
+               for size in sizes):
+            raise FitsError("every HDU size must be a positive block multiple")
+        total = sum(sizes)
+        if total <= 0 or total > MAX_DOWNLINK_BLOCKS * BLOCK:
+            raise FitsError("manifest archive must fit in 32 FITS blocks")
+        if not isinstance(raw_slots, (tuple, list)) or len(raw_slots) != 3:
+            raise FitsError("manifest must describe exactly three lanes")
+        slots = []
+        for lane in raw_slots:
+            if not isinstance(lane, (tuple, list)):
+                raise FitsError("each lane's slots must form a sequence")
+            lane_slots = []
+            for slot in lane:
+                if not isinstance(slot, (tuple, list)) or len(slot) != 4:
+                    raise FitsError("each slot must be (phase, offsets, size, digest)")
+                phase, offsets, size, digest = slot
+                if phase not in (PHASE_PRIORITY, PHASE_REST):
+                    raise FitsError("slot phase must be 0 or 1")
+                if size not in (HALF_BLOCK, BLOCK):
+                    raise FitsError("slot payload size must be 1440 or 2880")
+                if not isinstance(offsets, (tuple, list)) or not 1 <= len(offsets) <= 3:
+                    raise FitsError("a slot must reference one to three offsets")
+                if len(set(offsets)) != len(offsets):
+                    raise FitsError("slot offsets must be distinct")
+                for offset in offsets:
+                    if not isinstance(offset, int) or offset % size:
+                        raise FitsError("offsets must be size-aligned integers")
+                    if not 0 <= offset <= total - size:
+                        raise FitsError("slot fragment lies outside the archive")
+                    start = 0
+                    inside = False
+                    for hdu_size in sizes:
+                        if start <= offset and offset + size <= start + hdu_size:
+                            inside = True
+                            break
+                        start += hdu_size
+                    if not inside:
+                        raise FitsError(
+                            "every fragment must stay inside a single HDU")
+                if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+                    raise FitsError("digest must be a lowercase SHA-256 hex string")
+                lane_slots.append((phase, tuple(offsets), size, digest))
+            slots.append(tuple(lane_slots))
+        return sizes, tuple(slots)
+
+    def offer(self, lane, slot, payload):
+        """Submit one packet; return ``accepted``, ``duplicate`` or ``bad``."""
+        if not isinstance(lane, int) or isinstance(lane, bool) \
+                or not 0 <= lane < DOWNLINK_LANES:
+            return "bad"
+        if not isinstance(slot, int) or isinstance(slot, bool) \
+                or not 0 <= slot < len(self._slot_terms[lane]):
+            return "bad"
+        size, digest = self._slot_terms[lane][slot]
+        offsets = self._slots[lane][slot][1]
+        if not isinstance(payload, (bytes, bytearray, memoryview)) \
+                or len(payload) != size:
+            return "bad"
+        payload = bytes(payload)
+        if hashlib.sha256(payload).hexdigest() != digest:
+            return "bad"
+
+        key = (lane, slot)
+        previous = self._seen.get(key)
+        if previous is not None:
+            return "duplicate" if previous == payload else "bad"
+        self._seen[key] = payload
+
+        # The payload covers size/1440 half-block positions.  For each
+        # position its value is the XOR of the aligned fragment taken at
+        # every listed offset, so one offset set becomes one GF(2) equation
+        # over the corresponding global half-block units.
+        positions = size // HALF_BLOCK
+        for position in range(positions):
+            value = int.from_bytes(
+                payload[position * HALF_BLOCK:(position + 1) * HALF_BLOCK],
+                "big")
+            mask = 0
+            for offset in offsets:
+                mask |= 1 << ((offset + position * HALF_BLOCK)
+                              // HALF_BLOCK)
+            self._integrate(mask, value)
+        return "accepted"
+
+    def _integrate(self, mask, value):
+        """Gaussian-eliminate one GF(2) equation into the independent rows.
+
+        A row ``(row_mask, row_value)`` states that the XOR of every unit in
+        the mask equals ``row_value``.  Rows keep distinct pivot units (the
+        highest set bit), so reduction of any unit mask is deterministic.
+        """
+        while mask:
+            pivot = mask.bit_length() - 1
+            for row_mask, row_value in self._rows:
+                if row_mask.bit_length() - 1 == pivot:
+                    mask ^= row_mask
+                    value ^= row_value
+                    break
+            else:
+                self._rows.append((mask, value))
+                return
+
+    def _unit_value(self, unit):
+        """Return the half-block's bytes once it lies in the equation span."""
+        mask = 1 << unit
+        value = 0
+        while mask:
+            pivot = mask.bit_length() - 1
+            for row_mask, row_value in self._rows:
+                if row_mask.bit_length() - 1 == pivot:
+                    mask ^= row_mask
+                    value ^= row_value
+                    break
+            else:
+                return None
+        return value.to_bytes(HALF_BLOCK, "big")
+
+    def hdu(self, index):
+        """Return the HDU's exact original bytes as soon as they are certain."""
+        if not isinstance(index, int) or isinstance(index, bool) \
+                or not 0 <= index < len(self._sizes):
+            return None
+        first, count = self._hdu_units[index]
+        pieces = []
+        for unit in range(first, first + count):
+            value = self._unit_value(unit)
+            if value is None:
+                return None
+            pieces.append(value)
+        return b"".join(pieces)
