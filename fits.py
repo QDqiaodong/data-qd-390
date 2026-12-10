@@ -1,7 +1,11 @@
 """Read integer exposures from the FITS primary array and IMAGE extensions."""
 
+import io
 import re
 import struct
+import threading
+import weakref
+import zlib
 from dataclasses import dataclass, field
 from fractions import Fraction
 
@@ -249,6 +253,7 @@ def _scan_archive(source):
     """Walk every HDU header and seek over its data without reading it."""
     entries = []
     for index in range(257):
+        hdu_start = source.tell()
         primed = source.read(BLOCK)
         if not primed:
             break
@@ -257,13 +262,20 @@ def _scan_archive(source):
         else:
             # A blocking stream may return short non-empty chunks before EOF.
             block = primed + _read_exact_block(source, BLOCK - len(primed))
+        if not any(block):
+            # All-zero padding ends the archive before the medium's spare area.
+            break
         if index == 256:
             raise FitsError("truncated header or HDU limit exceeded")
         first, fields, datasum_tokens, data_offset = _read_header_fields(
             source, block)
         info = _hdu_info(index, first, fields, datasum_tokens, data_offset)
         entries.append(info)
-        source.seek(info.data_offset + info.padded_size)
+        # HduInfo.data_offset is the absolute data position for later seeks;
+        # relative to this HDU's start it is the header length, so adding the
+        # padded data size gives the whole HDU span from its start.
+        source.seek(hdu_start + info.data_offset - hdu_start
+                    + info.padded_size)
     return entries
 
 
@@ -441,3 +453,458 @@ def calibrated_cutouts(source, requests):
             continue
 
         yield _combine_cutout(hdus, records, request_index), None
+
+
+# ---------------------------------------------------------------------------
+# Crash-safe, versioned observation archive on a fixed-capacity block medium
+# ---------------------------------------------------------------------------
+
+SPARE_BLOCKS = 20
+MAX_UPDATES = 4
+MAX_BATCH_BLOCKS = 16
+# The last spare block carries the journal header; the others hold shadow
+# blocks for one in-flight or not-yet-reclaimed batch (<= 16 blocks).
+JOURNAL_MAGIC = b"FITSARCH"
+JOURNAL_PREPARED = 1
+JOURNAL_COMMITTED = 2
+JOURNAL_HEADER_SIZE = 64
+JOURNAL_ENTRY_SIZE = 16
+JOURNAL_MAX_ENTRIES = 16
+# Fixed header layout: magic(8) state(H) count(H) seq(I) reserved(I) = 16 bytes;
+# the CRC word lives at the end of the 1024-byte covered prefix.
+JOURNAL_HEAD_FIELDS = struct.Struct(">8sHHII")
+JOURNAL_CRC_OFFSET = 1020
+
+
+class _Layout:
+    """An immutable logical-block -> physical-block mapping for one version."""
+
+    __slots__ = ("mapping", "__weakref__")
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+
+
+class _BlockView:
+    """Blocking binary read/seek/tell view of one fixed archive version."""
+
+    def __init__(self, archive, layout, tracked=True):
+        self._archive = archive
+        self._layout = layout
+        self._length = archive.archive_blocks * BLOCK
+        self._pos = 0
+        self._closed = False
+        if tracked:
+            archive._live_layouts.add(layout)
+
+    def _physical(self, logical):
+        archive = self._archive
+        with archive._state_lock:
+            physical = self._layout.mapping[logical]
+        return archive.medium.read_block(physical)
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError("read from closed archive view")
+        if size is None or size < 0:
+            size = self._length - self._pos
+        remaining = self._length - self._pos
+        if size > remaining:
+            size = remaining
+        if size == 0:
+            return b""
+        start = self._pos
+        end = start + size
+        first_block = start // BLOCK
+        last_block = (end - 1) // BLOCK
+        pieces = []
+        for logical in range(first_block, last_block + 1):
+            block = self._physical(logical)
+            block_start = logical * BLOCK
+            lo = max(start, block_start) - block_start
+            hi = min(end, block_start + BLOCK) - block_start
+            pieces.append(block[lo:hi])
+        self._pos = end
+        return b"".join(pieces)
+
+    def seek(self, offset, whence=0):
+        if self._closed:
+            raise ValueError("seek on closed archive view")
+        if whence == 0:
+            target = offset
+        elif whence == 1:
+            target = self._pos + offset
+        elif whence == 2:
+            target = self._length + offset
+        else:
+            raise ValueError("invalid whence")
+        if not 0 <= target <= self._length:
+            raise ValueError("seek position out of range")
+        self._pos = target
+        return target
+
+    def tell(self):
+        if self._closed:
+            raise ValueError("tell on closed archive view")
+        return self._pos
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._archive._live_layouts.discard(self._layout)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def writable(self):
+        return False
+
+
+class ObservationArchive:
+    """Batch-correct FITS exposures on a fixed-capacity block medium.
+
+    The medium exposes ``read_block(index)`` / ``write_block(index, data)``
+    operating on whole 2880-byte blocks; a returned write is durable and a
+    crash leaves each block either fully old or fully new.  The first
+    ``archive_blocks`` blocks hold one complete FITS archive followed by
+    exactly 20 zeroed spare blocks.
+    """
+
+    def __init__(self, medium, archive_blocks):
+        if not isinstance(archive_blocks, int) or archive_blocks <= 0:
+            raise FitsError("archive_blocks must be a positive integer")
+        self.medium = medium
+        self.archive_blocks = archive_blocks
+        self.journal_index = archive_blocks + SPARE_BLOCKS - 1
+        # One writer per process; readers never take this lock for I/O.
+        self._write_lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._sequence = 0
+        self._journal = None
+        self._live_layouts = weakref.WeakSet()
+        self._identity = _Layout(tuple(range(archive_blocks)))
+        self._recover()
+
+    # -- journal -----------------------------------------------------------
+
+    def _read_journal(self):
+        block = self.medium.read_block(self.journal_index)
+        if len(block) != BLOCK:
+            raise FitsError("journal block has an unexpected size")
+        if not any(block):
+            return None
+        try:
+            magic, state, count, seq, reserved = \
+                JOURNAL_HEAD_FIELDS.unpack_from(block, 0)
+            crc = struct.unpack_from(">I", block, JOURNAL_CRC_OFFSET)[0]
+        except struct.error as error:
+            raise FitsError("malformed journal header") from error
+        if (magic != JOURNAL_MAGIC or state not in (JOURNAL_PREPARED,
+                JOURNAL_COMMITTED) or not 1 <= count <= JOURNAL_MAX_ENTRIES
+                or reserved):
+            raise FitsError("malformed journal header")
+        check = zlib.crc32(bytes(block[:JOURNAL_CRC_OFFSET])) & U32_MASK
+        if check != crc:
+            raise FitsError("journal header checksum mismatch")
+        entries = []
+        for pos in range(JOURNAL_HEADER_SIZE,
+                         JOURNAL_HEADER_SIZE + count * JOURNAL_ENTRY_SIZE,
+                         JOURNAL_ENTRY_SIZE):
+            target, spare = struct.unpack_from(">II", block, pos)
+            if not (0 <= target < self.archive_blocks and
+                    self.archive_blocks <= spare < self.journal_index
+                    and spare != self.journal_index):
+                raise FitsError("journal entry points outside the spare area")
+            entries.append((target, spare))
+        if len({target for target, _ in entries}) != count:
+            raise FitsError("journal entries must be unique")
+        return state, seq, tuple(entries)
+
+    def _write_journal(self, state, entries, sequence):
+        block = bytearray(BLOCK)
+        header = JOURNAL_HEAD_FIELDS.pack(
+            JOURNAL_MAGIC, state, len(entries), sequence, 0)
+        block[:len(header)] = header
+        pos = JOURNAL_HEADER_SIZE
+        for target, spare in entries:
+            struct.pack_into(">II", block, pos, target, spare)
+            pos += JOURNAL_ENTRY_SIZE
+        # The checksum covers the first 1020 bytes; the checksum word itself
+        # sits just outside that region.
+        checksum = zlib.crc32(bytes(block[:JOURNAL_CRC_OFFSET])) & U32_MASK
+        struct.pack_into(">I", block, JOURNAL_CRC_OFFSET, checksum)
+        self.medium.write_block(self.journal_index, bytes(block))
+
+    def _clear_journal(self):
+        self.medium.write_block(self.journal_index, bytes(BLOCK))
+
+    def _recover(self):
+        """Reopen path: make the primary area hold one complete version."""
+        journal = self._read_journal()
+        if journal is None:
+            return
+        state, sequence, entries = journal
+        self._sequence = sequence
+        if state == JOURNAL_COMMITTED:
+            # Idempotent phase-two replay; safe even if a prior replay was cut
+            # off halfway through: every target block is whole old or new.
+            for target, spare in entries:
+                self.medium.write_block(
+                    target, self.medium.read_block(spare))
+        # PREPARED means the commit flip never happened: the primary blocks
+        # still hold the complete previous version, so the shadows are stale.
+        # Zeroing the header first makes the cleanup itself crash-safe.
+        self._clear_journal()
+        for _, spare in entries:
+            self.medium.write_block(spare, bytes(BLOCK))
+
+    # -- versioned reads ---------------------------------------------------
+
+    def snapshot(self):
+        """Open an independent binary view fixed to one complete version."""
+        with self._state_lock:
+            layout = self._current_layout_locked()
+        return _BlockView(self, layout)
+
+    def _current_layout_locked(self):
+        """Reconstruct the committed mapping; identity when no journal is live."""
+        mapping = list(range(self.archive_blocks))
+        journal = getattr(self, "_journal", None)
+        if journal is not None:
+            for target, spare in journal[2]:
+                mapping[target] = spare
+        return _Layout(tuple(mapping))
+
+    # -- validation --------------------------------------------------------
+
+    def _scan_catalog(self):
+        # Internal validation view: it must never pin an archive version.
+        view = _BlockView(self, self._identity, tracked=False)
+        entries = _scan_archive(view)
+        catalog = {}
+        starts = {}
+        offset = 0
+        for info in entries:
+            catalog.setdefault(info.name, []).append(info)
+            starts[info.index] = offset
+            # data_offset is an absolute stream position; relative to this
+            # HDU's start it is the header length.  Add the padded data size
+            # for the whole HDU span.
+            offset += info.data_offset - offset + info.padded_size
+        if offset > self.archive_blocks * BLOCK:
+            raise FitsError("archive exceeds its declared block range")
+        trailing = self.archive_blocks - offset // BLOCK
+        if offset % BLOCK:
+            raise FitsError("archive ends inside a block")
+        if trailing and any(
+                self.medium.read_block(offset // BLOCK + extra)
+                for extra in range(trailing)):
+            raise FitsError("non-zero blocks follow the final HDU")
+        return catalog, starts
+
+    def _validate_updates(self, updates):
+        if not isinstance(updates, (list, tuple)):
+            updates = list(updates)
+        if not 1 <= len(updates) <= MAX_UPDATES:
+            raise FitsError("replace expects between 1 and 4 updates")
+        names = set()
+        plan = []
+        total_blocks = 0
+        for item in updates:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise FitsError("each update must be a (name, hdu_bytes) pair")
+            name, hdu_bytes = item
+            if not isinstance(name, str) or not name:
+                raise FitsError("exposure name must be a non-empty string")
+            if name in names:
+                raise FitsError("each exposure name may appear at most once")
+            if not isinstance(hdu_bytes, (bytes, bytearray, memoryview)):
+                raise FitsError("hdu_bytes must be bytes-like data")
+            hdu_bytes = bytes(hdu_bytes)
+            if not hdu_bytes or len(hdu_bytes) % BLOCK:
+                raise FitsError("replacement must be whole FITS blocks")
+            names.add(name)
+            plan.append((name, hdu_bytes))
+            total_blocks += len(hdu_bytes) // BLOCK
+        if total_blocks > MAX_BATCH_BLOCKS:
+            raise FitsError("batch exceeds the 16 block shadow capacity")
+
+        catalog, starts = self._scan_catalog()
+        resolved = []
+        for name, hdu_bytes in plan:
+            matches = catalog.get(name)
+            if not matches:
+                raise FitsError(f"no exposure named {name!r}")
+            if len(matches) > 1:
+                raise FitsError(f"exposure name {name!r} is not unique")
+            target = matches[0]
+            if target.shape is None:
+                raise FitsError(f"{name!r} is not a non-empty IMAGE extension")
+            self._check_replacement(name, hdu_bytes, target)
+            target_start = starts[target.index]
+            block_count = len(hdu_bytes) // BLOCK
+            target_blocks = (
+                target.data_offset - target_start
+                + target.padded_size) // BLOCK
+            if block_count != target_blocks:
+                raise FitsError(
+                    "replacement must keep the exposure's total block count")
+            resolved.append((name, hdu_bytes, target, target_start,
+                             block_count))
+        target_indices = [item[2].index for item in resolved]
+        if len(set(target_indices)) != len(target_indices):
+            raise FitsError("updates resolve to overlapping HDUs")
+        return resolved, total_blocks
+
+    def _check_replacement(self, name, hdu_bytes, target):
+        stream = io.BytesIO(hdu_bytes)
+        first_block = _read_exact_block(stream, BLOCK)
+        first, fields, datasum_tokens, data_offset = _read_header_fields(
+            stream, first_block)
+        if first != "XTENSION" or fields.get("XTENSION") != "'IMAGE" or (
+                number(fields, "PCOUNT"), number(fields, "GCOUNT")) != (0, 1):
+            raise FitsError(f"replacement for {name!r} must be an IMAGE extension")
+        depth = number(fields, "BITPIX")
+        axes = number(fields, "NAXIS")
+        if depth not in (16, 32) or axes != 2:
+            raise FitsError("replacement must be a two-dimensional integer image")
+        width = number(fields, "NAXIS1")
+        height = number(fields, "NAXIS2")
+        if (width, height) != target.shape:
+            raise FitsError("replacement must keep the exposure shape")
+        extname = fields.get("EXTNAME")
+        if extname is None or not extname.startswith("'") or \
+                extname[1:] != name:
+            raise FitsError("replacement EXTNAME must match the exposure name")
+        data_size = width * height * (depth // 8)
+        padded_size = data_size + (-data_size % BLOCK)
+        if data_offset + padded_size != len(hdu_bytes):
+            raise FitsError(
+                "replacement must contain exactly one complete IMAGE HDU")
+        if len(datasum_tokens) != 1:
+            raise FitsError("replacement must contain exactly one DATASUM card")
+        expected = _parse_datasum_token(datasum_tokens[0])
+        if expected is None:
+            raise FitsError("replacement DATASUM is malformed")
+        region = hdu_bytes[data_offset:data_offset + padded_size]
+        if any(region[data_size:]):
+            raise FitsError("replacement image padding must be zero")
+        if _datasum_checksum(region) != expected:
+            raise FitsError("replacement DATASUM does not verify")
+
+    # -- commit machinery --------------------------------------------------
+
+    def _reclaim_published(self):
+        """Move a committed shadow version back into the primary blocks.
+
+        All medium I/O happens outside :attr:`_state_lock`; the lock only ever
+        guards the in-memory mapping swap, so a blocked writer cannot stall a
+        reader whose medium reads are ready.
+        """
+        journal = self._journal
+        if journal is None:
+            return
+        _, _, entries = journal
+        spare_set = {spare for _, spare in entries}
+        # Callers must close views older than the current version before the
+        # next replace().  An old-version layout resolves every journal target
+        # directly to its primary block; such a view cannot survive the
+        # copy-back.  The current version maps those blocks into the spares.
+        with self._state_lock:
+            stale = [layout for layout in self._live_layouts
+                     if not any(physical in spare_set
+                                for physical in layout.mapping)]
+        if stale:
+            raise FitsError(
+                "close views opened before the current version first")
+        # Lock-free read of every shadow block before anything is overwritten.
+        shadow_cache = {spare: self.medium.read_block(spare)
+                        for _, spare in entries}
+        # 1) Copy every shadow block back to its primary target.  The journal
+        #    stays live, so snapshots opened meanwhile resolve the shadow
+        #    version (spares) and never observe a half-copied primary region.
+        for target, spare in entries:
+            self.medium.write_block(target, shadow_cache[spare])
+
+        with self._state_lock:
+            # 2) Atomic in-memory publish of the new identity layout.  Every
+            #    already-open view is moved off the spares in the same critical
+            #    section, so by the time we return no live view references a
+            #    spare block.
+            for layout in list(self._live_layouts):
+                mapping = list(layout.mapping)
+                for target, spare in entries:
+                    for logical, physical in enumerate(mapping):
+                        if physical == target:
+                            mapping[logical] = spare
+                        elif physical == spare:
+                            mapping[logical] = target
+                layout.mapping = tuple(mapping)
+            identity = _Layout(tuple(range(self.archive_blocks)))
+            self._journal = None
+            self._identity = identity
+
+        # 3) Only now, with every target holding the new bytes and no live view
+        #    pointing into the spare area, is it safe to drop the journal and
+        #    zero the shadow blocks.  A crash here just replays on reopen.
+        self._clear_journal()
+        for _, spare in entries:
+            self.medium.write_block(spare, bytes(BLOCK))
+
+    def replace(self, updates):
+        """Atomically apply a validated batch of exposure replacements."""
+        with self._write_lock:
+            # Validate before any media write, so a rejected batch always
+            # performs zero writes even when a previous journal is still live.
+            # The catalog is read through the identity mapping; names, shapes
+            # and block counts are replacement invariants, so validating
+            # against the primary bytes while a shadow version is published is
+            # equivalent to validating after reclaim.
+            resolved, _ = self._validate_updates(updates)
+
+            # Reclaim any previous batch first.  This performs medium I/O
+            # without holding _state_lock; the write lock above is the sole
+            # writer exclusion.
+            self._reclaim_published()
+
+            spare_first = self.archive_blocks
+            plan = []
+            cursor = spare_first
+            for name, hdu_bytes, target, target_start, block_count in resolved:
+                if cursor + block_count > self.journal_index:
+                    raise FitsError(
+                        "batch shadow blocks would overwrite the journal")
+                spare_blocks = tuple(range(cursor, cursor + block_count))
+                cursor += block_count
+                plan.append((target, target_start, block_count,
+                             hdu_bytes, spare_blocks))
+            entries = tuple(
+                (target_start // BLOCK + offset, spare_blocks[offset])
+                for _, target_start, block_count, _, spare_blocks in plan
+                for offset in range(block_count))
+            with self._state_lock:
+                sequence = self._sequence + 1
+
+            # Phase 1: shadow blocks, then the PREPARED journal.  None of these
+            # writes changes any primary block, so readers keep the old version.
+            for _, _, _, hdu_bytes, spare_blocks in plan:
+                for offset, spare in enumerate(spare_blocks):
+                    self.medium.write_block(
+                        spare, hdu_bytes[offset * BLOCK:(offset + 1) * BLOCK])
+            self._write_journal(JOURNAL_PREPARED, entries, sequence)
+
+            # Phase 2: a single journal flip publishes the whole batch.  New
+            # snapshots resolve either the old or the complete new version.
+            self._write_journal(JOURNAL_COMMITTED, entries, sequence)
+            with self._state_lock:
+                self._journal = (JOURNAL_COMMITTED, sequence, entries)
+                self._sequence = sequence
+        return None
