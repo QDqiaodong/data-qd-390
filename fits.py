@@ -7,7 +7,7 @@ import struct
 import threading
 import weakref
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 BLOCK = 2880
@@ -1245,3 +1245,950 @@ class DownlinkReceiver:
                 return None
             pieces.append(value)
         return b"".join(pieces)
+
+
+# ---------------------------------------------------------------------------
+# Compact, fault-locatable 4096-byte-page exposure volumes
+# ---------------------------------------------------------------------------
+
+VOLUME_PAGE_SIZE = 4096
+TILE_PIXEL_SIZE = 64
+MAX_VOLUME_EXPOSURES = 8
+MAX_VOLUME_TILES = 256
+MAX_VOLUME_MISSING = 256
+MAX_EXPORT_PIXELS = 4096
+
+VOLUME_MAGIC = b"FITSVOL1"
+VOLUME_VERSION = 1
+DIR_PAGE_MAGIC = b"FVD1"
+TILE_FRAME_MAGIC = b"FTL1"
+
+# Directory page: 10-byte prefix, 4-byte CRC, then payload.
+DIR_PAGE_PREFIX = struct.Struct(">4sHHH")
+DIR_PAGE_HEADER_SIZE = DIR_PAGE_PREFIX.size + 4
+DIR_PAGE_PAYLOAD_SIZE = VOLUME_PAGE_SIZE - DIR_PAGE_HEADER_SIZE
+
+# Logical directory header: magic, version, page size, exposure count,
+# total tile count, present tile count, tile-area pages, volume pages,
+# and the complete logical directory length (including its CRC).
+VOLUME_DIR_HEADER = struct.Struct(">8sBHBHHIII")
+TILE_RECORD = struct.Struct(">BBBBIHI")
+TILE_FRAME_HEADER = struct.Struct(">4sBBHHI")
+
+CODEC_RAW = 0
+CODEC_PRED_VARINT_ZLIB = 1
+
+TILE_OK = "ok"
+TILE_MISSING = "missing"
+TILE_UNREADABLE = "unreadable"
+
+QUALITY_VALID = 0
+QUALITY_BLANK = 1
+QUALITY_MISSING = 2
+QUALITY_UNREADABLE = 3
+
+_TILE_PRESENT = 0
+_TILE_COLLECTION_MISSING = 1
+
+
+class _VolumeFormatError(FitsError):
+    """Internal malformed-volume condition; callers map media faults."""
+
+
+@dataclass(frozen=True)
+class _PackedExposure:
+    name: str
+    width: int
+    height: int
+    depth: int
+    blank: int | None
+    scale_text: str
+    zero_text: str
+    scale: Fraction
+    zero: Fraction
+    raw: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _ExposureMeta:
+    name: str
+    width: int
+    height: int
+    depth: int
+    blank: int | None
+    scale_text: str
+    zero_text: str
+    scale: Fraction
+    zero: Fraction
+
+
+@dataclass(frozen=True)
+class _TileEntry:
+    exposure_index: int
+    tx: int
+    ty: int
+    status: int
+    page_start: int
+    frame_length: int
+    frame_crc: int
+
+
+@dataclass(frozen=True)
+class _VolumeDirectory:
+    exposures: tuple[_ExposureMeta, ...]
+    tiles: tuple[_TileEntry, ...]
+    tile_map: dict[tuple[str, int, int], _TileEntry]
+    directory_pages: int
+    tile_area_pages: int
+    total_pages: int
+
+
+def _is_strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _tile_grid_size(exposure):
+    columns = (exposure.width + TILE_PIXEL_SIZE - 1) // TILE_PIXEL_SIZE
+    rows = (exposure.height + TILE_PIXEL_SIZE - 1) // TILE_PIXEL_SIZE
+    return columns, rows
+
+
+def _tile_actual_size(exposure, tx, ty):
+    x0 = tx * TILE_PIXEL_SIZE
+    y0 = ty * TILE_PIXEL_SIZE
+    return (min(TILE_PIXEL_SIZE, exposure.width - x0),
+            min(TILE_PIXEL_SIZE, exposure.height - y0))
+
+
+def _normalize_missing(missing):
+    try:
+        items = list(missing)
+    except TypeError as error:
+        raise FitsError("missing must be an iterable of tile coordinates") from error
+    if len(items) > MAX_VOLUME_MISSING:
+        raise FitsError("at most 256 missing tiles may be listed")
+
+    normalized = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise FitsError("each missing entry must be (name, tile column, tile row)")
+        name, tx, ty = item
+        if not isinstance(name, str) or not name:
+            raise FitsError("missing exposure name must be a non-empty string")
+        if not _is_strict_int(tx) or not _is_strict_int(ty):
+            raise FitsError("tile coordinates must be integers")
+        key = (name, tx, ty)
+        if key in seen:
+            raise FitsError("missing tile coordinates must be unique")
+        seen.add(key)
+        normalized.append(key)
+    return tuple(normalized)
+
+
+def _read_pack_source(source):
+    for attribute in ("read", "seek", "tell"):
+        if not callable(getattr(source, attribute, None)):
+            raise FitsError("pack source must support read/seek/tell")
+    try:
+        if source.tell() != 0:
+            raise FitsError("pack source must be positioned at zero")
+    except OSError as error:
+        raise FitsError("cannot determine source position") from error
+
+    exposures = []
+    for index in range(257):
+        primed = source.read(BLOCK)
+        if not primed:
+            if index == 0:
+                raise FitsError("empty FITS source")
+            break
+        if not isinstance(primed, (bytes, bytearray, memoryview)):
+            raise FitsError("source.read must return bytes")
+        if len(primed) != BLOCK:
+            block = bytes(primed) + _read_exact_block(
+                source, BLOCK - len(primed))
+        else:
+            block = bytes(primed)
+
+        # A zero block is the conventional end of an archive's padding.
+        if not any(block):
+            break
+        if index == 256:
+            raise FitsError("FITS archive exceeds 256 HDUs")
+
+        first, fields, datasum_tokens, data_offset = _read_header_fields(
+            source, block)
+        info = _hdu_info(index, first, fields, datasum_tokens, data_offset)
+        if info.shape is None:
+            # Empty HDUs are supported by exposures() but are not volume tiles.
+            continue
+
+        try:
+            region = _read_region(source, info.padded_size)
+        except _TruncatedRegion as error:
+            raise FitsError("truncated FITS image data") from error
+        region = bytes(region)
+        if any(region[info.data_size:]):
+            raise FitsError("nonzero FITS image padding")
+
+        code = ">h" if info.depth == 16 else ">i"
+        raw = tuple(value for value, in struct.iter_unpack(
+            code, region[:info.data_size]))
+        scale_text = fields.get("BSCALE", "1")
+        zero_text = fields.get("BZERO", "0")
+        try:
+            scale = Fraction(scale_text.replace("D", "E"))
+            zero = Fraction(zero_text.replace("D", "E"))
+        except (ValueError, ZeroDivisionError) as error:
+            raise FitsError("invalid FITS scaling parameter") from error
+
+        exposures.append(_PackedExposure(
+            name=info.name,
+            width=info.shape[0],
+            height=info.shape[1],
+            depth=info.depth,
+            blank=info.blank,
+            scale_text=scale_text,
+            zero_text=zero_text,
+            scale=scale,
+            zero=zero,
+            raw=raw,
+        ))
+    return tuple(exposures)
+
+
+# ---------------------------------------------------------------------------
+# Lossless tile codec: a two-dimensional predictor followed by zigzag
+# LEB128 integers and zlib.  Random/incompressible tiles fall back to raw
+# signed integer bytes.
+# ---------------------------------------------------------------------------
+
+def _zigzag_encode(value):
+    return 2 * value if value >= 0 else -2 * value - 1
+
+
+def _zigzag_decode(value):
+    if value & 1:
+        return -((value + 1) // 2)
+    return value // 2
+
+
+def _uleb128_encode(value):
+    encoded = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            encoded.append(byte | 0x80)
+        else:
+            encoded.append(byte)
+            return bytes(encoded)
+
+
+def _uleb128_decode(data, position):
+    result = 0
+    shift = 0
+    while True:
+        if position >= len(data) or shift > 70:
+            raise ValueError("truncated or invalid LEB128 integer")
+        byte = data[position]
+        position += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, position
+        shift += 7
+
+
+def _encode_predicted_payload(values, width, height):
+    encoded = []
+    for y in range(height):
+        for x in range(width):
+            index = y * width + x
+            value = values[index]
+            if y == 0 and x == 0:
+                predictor = 0
+            elif y == 0:
+                predictor = values[index - 1]
+            elif x == 0:
+                predictor = values[index - width]
+            else:
+                predictor = (values[index - 1]
+                             + values[index - width]
+                             - values[index - width - 1])
+            residual = value - predictor
+            encoded.append(_uleb128_encode(_zigzag_encode(residual)))
+    return zlib.compress(b"".join(encoded), 9)
+
+
+def _decode_predicted_payload(payload, width, height, depth):
+    data = zlib.decompress(payload)
+    values = []
+    position = 0
+    minimum = -(1 << (depth - 1))
+    maximum = (1 << (depth - 1)) - 1
+
+    for y in range(height):
+        for x in range(width):
+            zigzag, position = _uleb128_decode(data, position)
+            residual = _zigzag_decode(zigzag)
+            index = len(values)
+            if y == 0 and x == 0:
+                predictor = 0
+            elif y == 0:
+                predictor = values[index - 1]
+            elif x == 0:
+                predictor = values[index - width]
+            else:
+                predictor = (values[index - 1]
+                             + values[index - width]
+                             - values[index - width - 1])
+            value = predictor + residual
+            if not minimum <= value <= maximum:
+                raise ValueError("decoded pixel outside FITS integer range")
+            values.append(value)
+    if position != len(data):
+        raise ValueError("trailing bytes in predicted tile payload")
+    return tuple(values)
+
+
+def _encode_tile_frame(depth, width, height, values):
+    count = width * height
+    code = "h" if depth == 16 else "i"
+    raw_payload = struct.pack(">" + str(count) + code, *values)
+    predicted_payload = _encode_predicted_payload(values, width, height)
+    if len(predicted_payload) < len(raw_payload):
+        codec = CODEC_PRED_VARINT_ZLIB
+        payload = predicted_payload
+    else:
+        codec = CODEC_RAW
+        payload = raw_payload
+
+    prefix = TILE_FRAME_HEADER.pack(
+        TILE_FRAME_MAGIC, codec, depth, width, height, len(payload))
+    crc = zlib.crc32(prefix + payload) & U32_MASK
+    frame = prefix + payload + struct.pack(">I", crc)
+    return frame, crc
+
+
+def _decode_tile_frame(frame, exposure, entry, width, height):
+    minimum_length = TILE_FRAME_HEADER.size + 4
+    if len(frame) < minimum_length:
+        raise _VolumeFormatError("tile frame is too short")
+    (magic, codec, depth, frame_width, frame_height,
+     payload_length) = TILE_FRAME_HEADER.unpack_from(frame, 0)
+    if magic != TILE_FRAME_MAGIC:
+        raise _VolumeFormatError("bad tile frame magic")
+    if depth != exposure.depth or frame_width != width or frame_height != height:
+        raise _VolumeFormatError("tile frame dimensions do not match directory")
+    expected_length = TILE_FRAME_HEADER.size + payload_length + 4
+    if len(frame) != expected_length:
+        raise _VolumeFormatError("tile frame length mismatch")
+
+    stored_crc = struct.unpack_from(">I", frame, expected_length - 4)[0]
+    if stored_crc != entry.frame_crc:
+        raise _VolumeFormatError("tile directory CRC mismatch")
+    if (zlib.crc32(frame[:-4]) & U32_MASK) != stored_crc:
+        raise _VolumeFormatError("tile frame CRC mismatch")
+
+    payload_start = TILE_FRAME_HEADER.size
+    payload = frame[payload_start:payload_start + payload_length]
+    count = width * height
+    if codec == CODEC_RAW:
+        code = "h" if depth == 16 else "i"
+        values = struct.unpack(">" + str(count) + code, payload)
+    elif codec == CODEC_PRED_VARINT_ZLIB:
+        values = _decode_predicted_payload(payload, width, height, depth)
+    else:
+        raise _VolumeFormatError("unknown tile codec")
+    if len(values) != count:
+        raise _VolumeFormatError("tile pixel count mismatch")
+    return values
+
+
+def _encode_directory(exposures, entries, tile_area_pages, total_pages):
+    body = bytearray(VOLUME_DIR_HEADER.size)
+
+    for exposure in exposures:
+        name_bytes = exposure.name.encode("ascii")
+        if len(name_bytes) > 0xFFFF:
+            raise FitsError("exposure name is too long")
+        body += struct.pack(">H", len(name_bytes))
+        body += name_bytes
+        body += struct.pack(">HHB", exposure.width, exposure.height,
+                            exposure.depth)
+        if exposure.blank is None:
+            body.append(0)
+        else:
+            body.append(1)
+            body += struct.pack(">i", exposure.blank)
+        for token in (exposure.scale_text, exposure.zero_text):
+            token_bytes = token.encode("ascii")
+            if len(token_bytes) > 0xFFFF:
+                raise FitsError("FITS scaling token is too long")
+            body += struct.pack(">H", len(token_bytes))
+            body += token_bytes
+
+    present_count = sum(entry.status == _TILE_PRESENT for entry in entries)
+    for entry in entries:
+        body += TILE_RECORD.pack(
+            entry.exposure_index, entry.tx, entry.ty, entry.status,
+            entry.page_start, entry.frame_length, entry.frame_crc)
+
+    directory_length = len(body) + 4
+    VOLUME_DIR_HEADER.pack_into(
+        body, 0, VOLUME_MAGIC, VOLUME_VERSION, VOLUME_PAGE_SIZE,
+        len(exposures), len(entries), present_count, tile_area_pages,
+        total_pages, directory_length)
+    crc = zlib.crc32(bytes(body)) & U32_MASK
+    body += struct.pack(">I", crc)
+    return bytes(body)
+
+
+def _wrap_directory_pages(directory_bytes):
+    chunks = [
+        directory_bytes[start:start + DIR_PAGE_PAYLOAD_SIZE]
+        for start in range(0, len(directory_bytes), DIR_PAGE_PAYLOAD_SIZE)
+    ]
+    pages = []
+    for index, chunk in enumerate(chunks):
+        prefix = DIR_PAGE_PREFIX.pack(
+            DIR_PAGE_MAGIC, index, len(chunks), len(chunk))
+        crc = zlib.crc32(prefix + chunk) & U32_MASK
+        page = bytearray(VOLUME_PAGE_SIZE)
+        page[0:len(prefix)] = prefix
+        struct.pack_into(">I", page, DIR_PAGE_PREFIX.size, crc)
+        page[DIR_PAGE_HEADER_SIZE:DIR_PAGE_HEADER_SIZE + len(chunk)] = chunk
+        pages.append(bytes(page))
+    return pages
+
+
+def _decode_directory_page(page):
+    if not isinstance(page, (bytes, bytearray, memoryview)):
+        raise _VolumeFormatError("directory page must be bytes")
+    page = bytes(page)
+    if len(page) != VOLUME_PAGE_SIZE:
+        raise _VolumeFormatError("directory page has an unexpected size")
+    magic, index, page_count, payload_length = DIR_PAGE_PREFIX.unpack_from(page)
+    if magic != DIR_PAGE_MAGIC:
+        raise _VolumeFormatError("bad directory page magic")
+    if not 1 <= page_count <= 256 or not 0 <= index < page_count:
+        raise _VolumeFormatError("invalid directory page index")
+    if payload_length > DIR_PAGE_PAYLOAD_SIZE:
+        raise _VolumeFormatError("directory payload too large")
+    crc = struct.unpack_from(">I", page, DIR_PAGE_PREFIX.size)[0]
+    payload = page[DIR_PAGE_HEADER_SIZE:
+                   DIR_PAGE_HEADER_SIZE + payload_length]
+    if (zlib.crc32(page[:DIR_PAGE_PREFIX.size] + payload) & U32_MASK) != crc:
+        raise _VolumeFormatError("directory page CRC mismatch")
+    return index, page_count, payload
+
+
+def _decode_directory_bytes(data, medium_page_count, directory_page_count):
+    if len(data) < VOLUME_DIR_HEADER.size:
+        raise _VolumeFormatError("directory is too short")
+    (magic, version, page_size, exposure_count, tile_total, present_count,
+     tile_area_pages, total_pages, directory_length) = (
+        VOLUME_DIR_HEADER.unpack_from(data, 0))
+    if magic != VOLUME_MAGIC or version != VOLUME_VERSION:
+        raise _VolumeFormatError("bad volume directory magic/version")
+    if page_size != VOLUME_PAGE_SIZE:
+        raise _VolumeFormatError("unsupported volume page size")
+    if directory_length != len(data):
+        raise _VolumeFormatError("directory length mismatch")
+    if (zlib.crc32(data[:-4]) & U32_MASK) != struct.unpack_from(">I", data,
+                                                                len(data) - 4)[0]:
+        raise _VolumeFormatError("directory CRC mismatch")
+    if total_pages != medium_page_count:
+        raise _VolumeFormatError("medium page count does not match directory")
+    if not 1 <= exposure_count <= MAX_VOLUME_EXPOSURES:
+        raise _VolumeFormatError("invalid exposure count")
+    if not 1 <= tile_total <= MAX_VOLUME_TILES:
+        raise _VolumeFormatError("invalid tile count")
+    if total_pages != 2 * directory_page_count + tile_area_pages:
+        raise _VolumeFormatError("directory layout is inconsistent")
+
+    position = VOLUME_DIR_HEADER.size
+    exposures = []
+    for exposure_index in range(exposure_count):
+        name_length = struct.unpack_from(">H", data, position)[0]
+        position += 2
+        name = data[position:position + name_length].decode("ascii")
+        position += name_length
+        width, height, depth = struct.unpack_from(">HHB", data, position)
+        position += 5
+        has_blank = data[position]
+        position += 1
+        blank = None
+        if has_blank:
+            blank = struct.unpack_from(">i", data, position)[0]
+            position += 4
+        scale_length = struct.unpack_from(">H", data, position)[0]
+        position += 2
+        scale_text = data[position:position + scale_length].decode("ascii")
+        position += scale_length
+        zero_length = struct.unpack_from(">H", data, position)[0]
+        position += 2
+        zero_text = data[position:position + zero_length].decode("ascii")
+        position += zero_length
+        if depth not in (16, 32) or width <= 0 or height <= 0:
+            raise _VolumeFormatError("invalid exposure metadata")
+        if blank is not None and not (
+                -(1 << (depth - 1)) <= blank < (1 << (depth - 1))):
+            raise _VolumeFormatError("invalid BLANK value")
+        try:
+            scale = Fraction(scale_text.replace("D", "E"))
+            zero = Fraction(zero_text.replace("D", "E"))
+        except (ValueError, ZeroDivisionError) as error:
+            raise _VolumeFormatError("invalid scaling in directory") from error
+        exposures.append(_ExposureMeta(
+            name=name, width=width, height=height, depth=depth, blank=blank,
+            scale_text=scale_text, zero_text=zero_text, scale=scale, zero=zero))
+
+    if len({exposure.name for exposure in exposures}) != len(exposures):
+        raise _VolumeFormatError("duplicate exposure names in directory")
+
+    tiles = []
+    tile_map = {}
+    actual_present = 0
+    tile_start = directory_page_count
+    tile_end = directory_page_count + tile_area_pages
+    for _ in range(tile_total):
+        entry = _TileEntry(*TILE_RECORD.unpack_from(data, position))
+        position += TILE_RECORD.size
+        if not 0 <= entry.exposure_index < exposure_count:
+            raise _VolumeFormatError("tile exposure index out of range")
+        exposure = exposures[entry.exposure_index]
+        columns, rows = _tile_grid_size(exposure)
+        if not (0 <= entry.tx < columns and 0 <= entry.ty < rows):
+            raise _VolumeFormatError("tile coordinate outside exposure")
+        key = (exposure.name, entry.tx, entry.ty)
+        if key in tile_map:
+            raise _VolumeFormatError("duplicate tile in directory")
+        if entry.status == _TILE_COLLECTION_MISSING:
+            if (entry.page_start != 0 or entry.frame_length != 0
+                    or entry.frame_crc != 0):
+                raise _VolumeFormatError("missing tile has storage records")
+        elif entry.status == _TILE_PRESENT:
+            actual_present += 1
+            if entry.frame_length < TILE_FRAME_HEADER.size + 4:
+                raise _VolumeFormatError("present tile frame is empty")
+            frame_pages = (entry.frame_length + VOLUME_PAGE_SIZE - 1
+                           ) // VOLUME_PAGE_SIZE
+            if (entry.page_start < tile_start
+                    or entry.page_start + frame_pages > tile_end):
+                raise _VolumeFormatError("tile page range outside tile area")
+        else:
+            raise _VolumeFormatError("unknown tile status")
+        tiles.append(entry)
+        tile_map[key] = entry
+
+    if position != len(data) - 4 or actual_present != present_count:
+        raise _VolumeFormatError("directory records are inconsistent")
+
+    return _VolumeDirectory(
+        exposures=tuple(exposures), tiles=tuple(tiles), tile_map=tile_map,
+        directory_pages=directory_page_count,
+        tile_area_pages=tile_area_pages, total_pages=total_pages)
+
+
+def pack_volume(source, missing):
+    """Pack complete integer FITS exposures into a self-describing page volume.
+
+    The returned ``bytes`` is a sequence of contiguous 4096-byte medium pages.
+    Each present tile owns a disjoint, page-aligned frame run; two CRC-protected
+    directory copies bracket the tile area.  A single bad page therefore either
+    loses one tile frame or is absorbed by the redundant directory copy.
+    """
+    missing_keys = _normalize_missing(missing)
+    exposures = _read_pack_source(source)
+
+    if not 1 <= len(exposures) <= MAX_VOLUME_EXPOSURES:
+        raise FitsError("volume must contain between 1 and 8 exposures")
+    names = [exposure.name for exposure in exposures]
+    if len(set(names)) != len(names):
+        raise FitsError("volume exposure names must be unique")
+    exposure_by_name = {exposure.name: exposure for exposure in exposures}
+
+    grid_sizes = {}
+    total_tiles = 0
+    for exposure in exposures:
+        columns, rows = _tile_grid_size(exposure)
+        grid_sizes[exposure.name] = (columns, rows)
+        total_tiles += columns * rows
+    if total_tiles > MAX_VOLUME_TILES:
+        raise FitsError("volume may contain at most 256 tiles")
+
+    missing_set = set(missing_keys)
+    for name, tx, ty in missing_keys:
+        exposure = exposure_by_name.get(name)
+        if exposure is None:
+            raise FitsError(f"missing entry names unknown exposure {name!r}")
+        columns, rows = grid_sizes[name]
+        if not (0 <= tx < columns and 0 <= ty < rows):
+            raise FitsError(
+                f"missing tile coordinate ({tx},{ty}) outside {name} grid")
+
+    plans = []
+    for exposure_index, exposure in enumerate(exposures):
+        columns, rows = grid_sizes[exposure.name]
+        for ty in range(rows):
+            for tx in range(columns):
+                if (exposure.name, tx, ty) in missing_set:
+                    entry = _TileEntry(
+                        exposure_index, tx, ty,
+                        _TILE_COLLECTION_MISSING, 0, 0, 0)
+                    plans.append((entry, b""))
+                    continue
+
+                width, height = _tile_actual_size(exposure, tx, ty)
+                x0 = tx * TILE_PIXEL_SIZE
+                y0 = ty * TILE_PIXEL_SIZE
+                values = []
+                for row in range(height):
+                    y = y0 + row
+                    start = y * exposure.width + x0
+                    values.extend(exposure.raw[start:start + width])
+                frame, frame_crc = _encode_tile_frame(
+                    exposure.depth, width, height, values)
+                entry = _TileEntry(
+                    exposure_index, tx, ty, _TILE_PRESENT,
+                    0, len(frame), frame_crc)
+                plans.append((entry, frame))
+
+    # The fixed-size tile records make the preliminary and final directory
+    # exactly the same length, so the directory page count is stable.
+    preliminary_directory = _encode_directory(exposures, [entry for entry, _ in plans],
+                                              0, 0)
+    directory_pages = (
+        (len(preliminary_directory) + DIR_PAGE_PAYLOAD_SIZE - 1)
+        // DIR_PAGE_PAYLOAD_SIZE)
+
+    final_entries = []
+    tile_blocks = []
+    cursor = directory_pages
+    tile_area_pages = 0
+    for entry, frame in plans:
+        if entry.status == _TILE_COLLECTION_MISSING:
+            final_entries.append(entry)
+            tile_blocks.append(b"")
+            continue
+        frame_pages = (len(frame) + VOLUME_PAGE_SIZE - 1) // VOLUME_PAGE_SIZE
+        page_start = cursor
+        final_entries.append(replace(entry, page_start=page_start))
+        block = frame + b"\x00" * (frame_pages * VOLUME_PAGE_SIZE - len(frame))
+        tile_blocks.append(block)
+        cursor += frame_pages
+        tile_area_pages += frame_pages
+
+    total_pages = cursor + directory_pages
+    directory_bytes = _encode_directory(
+        exposures, final_entries, tile_area_pages, total_pages)
+    actual_directory_pages = (
+        (len(directory_bytes) + DIR_PAGE_PAYLOAD_SIZE - 1)
+        // DIR_PAGE_PAYLOAD_SIZE)
+    if actual_directory_pages != directory_pages:
+        raise FitsError("internal directory page allocation error")
+    directory_pages_bytes = _wrap_directory_pages(directory_bytes)
+    if len(directory_pages_bytes) != directory_pages:
+        raise FitsError("internal directory page wrapping error")
+
+    volume = bytearray()
+    for page in directory_pages_bytes:
+        volume.extend(page)
+    for block in tile_blocks:
+        volume.extend(block)
+    # Identical redundant directory copy at the end of the medium.
+    for page in directory_pages_bytes:
+        volume.extend(page)
+
+    if len(volume) != total_pages * VOLUME_PAGE_SIZE:
+        raise FitsError("internal volume length error")
+    return bytes(volume)
+
+
+class ExposureVolume:
+    """Random access to a packed :func:`pack_volume` page medium.
+
+    The medium only needs ``page_count`` and ``read_page(index)``.  A failing
+    or corrupted page is isolated to its own tile frame or to one directory
+    copy; at most one previously readable tile becomes unreadable per use.
+    """
+
+    def __init__(self, medium):
+        self.medium = medium
+        page_count = getattr(medium, "page_count", None)
+        if callable(page_count):
+            page_count = page_count()
+        if not _is_strict_int(page_count) or page_count <= 0:
+            raise FitsError("medium must provide a positive integer page_count")
+        if not callable(getattr(medium, "read_page", None)):
+            raise FitsError("medium must provide read_page(index)")
+        self.page_count = page_count
+        self._directory = self._open_directory()
+        self._exposures = {
+            exposure.name: exposure for exposure in self._directory.exposures}
+
+    def _read_page(self, index):
+        page = self.medium.read_page(index)
+        if isinstance(page, (bytes, bytearray, memoryview)):
+            page = bytes(page)
+        else:
+            raise OSError("read_page must return a page of bytes")
+        if len(page) != VOLUME_PAGE_SIZE:
+            raise OSError("read_page returned an unexpected page size")
+        return page
+
+    def _read_directory_copy(self, start, page_count, first_page=None,
+                             first_relative_index=0):
+        payloads = []
+        for relative_index in range(page_count):
+            if (first_page is not None
+                    and relative_index == first_relative_index):
+                page = first_page
+            else:
+                page = self._read_page(start + relative_index)
+            index, count, payload = _decode_directory_page(page)
+            if index != relative_index or count != page_count:
+                raise _VolumeFormatError("directory page sequence mismatch")
+            payloads.append(payload)
+        return _decode_directory_bytes(
+            b"".join(payloads), self.page_count, page_count)
+
+    def _open_directory(self):
+        # Preferred copy starts at page zero.  Reading only its first page is
+        # enough to learn the number of directory pages in the common case.
+        try:
+            first_page = self._read_page(0)
+            _, directory_page_count, _ = _decode_directory_page(first_page)
+            return self._read_directory_copy(
+                0, directory_page_count, first_page=first_page,
+                first_relative_index=0)
+        except Exception as primary_error:
+            primary_failure = primary_error
+
+        # The redundant copy ends at the final medium page.  Its last page
+        # carries the same page count and can locate the whole copy.
+        try:
+            last_page = self._read_page(self.page_count - 1)
+            last_index, directory_page_count, _ = _decode_directory_page(last_page)
+            if last_index != directory_page_count - 1:
+                raise _VolumeFormatError("backup directory last page index mismatch")
+            backup_start = self.page_count - directory_page_count
+            return self._read_directory_copy(
+                backup_start, directory_page_count, first_page=last_page,
+                first_relative_index=directory_page_count - 1)
+        except Exception as backup_error:
+            raise FitsError(
+                "volume directory could not be read from either copy"
+            ) from backup_error
+
+    def _validate_tile_coordinates(self, exposure, tx, ty):
+        if not _is_strict_int(tx) or not _is_strict_int(ty):
+            raise FitsError("tile coordinates must be integers")
+        columns, rows = _tile_grid_size(exposure)
+        if not 0 <= tx < columns or not 0 <= ty < rows:
+            raise FitsError("tile coordinates are outside the exposure")
+
+    def _load_tile(self, entry, exposure):
+        if entry.status == _TILE_COLLECTION_MISSING:
+            return TILE_MISSING, None
+        try:
+            frame_data = bytearray()
+            frame_pages = (entry.frame_length + VOLUME_PAGE_SIZE - 1
+                          ) // VOLUME_PAGE_SIZE
+            for offset in range(frame_pages):
+                frame_data.extend(self._read_page(entry.page_start + offset))
+            frame = bytes(frame_data[:entry.frame_length])
+            width, height = _tile_actual_size(exposure, entry.tx, entry.ty)
+            values = _decode_tile_frame(frame, exposure, entry, width, height)
+            return TILE_OK, values
+        except Exception:
+            # OSError from a failed medium read, corrupted page contents,
+            # checksum failure or codec failure all isolate this one tile.
+            return TILE_UNREADABLE, None
+
+    def tile(self, name, tx, ty):
+        """Return ``(status, pixels)`` for one 64-by-64 tile.
+
+        ``status`` is ``ok``, ``missing`` (known absent at collection time)
+        or ``unreadable`` (a damaged medium page prevented recovery).  For
+        ``ok`` tiles, ``pixels`` is a row-major tuple of exact physical
+        ``Fraction`` values, with original ``BLANK`` samples as ``None``.
+        """
+        exposure = self._exposures.get(name)
+        if exposure is None:
+            raise FitsError(f"unknown exposure {name!r}")
+        self._validate_tile_coordinates(exposure, tx, ty)
+        entry = self._directory.tile_map[(name, tx, ty)]
+        status, raw_values = self._load_tile(entry, exposure)
+
+        if status == TILE_MISSING:
+            return TILE_MISSING, None
+        if status == TILE_UNREADABLE:
+            return TILE_UNREADABLE, None
+
+        pixels = tuple(
+            None if exposure.blank is not None and raw == exposure.blank
+            else exposure.zero + raw * exposure.scale
+            for raw in raw_values)
+        return TILE_OK, pixels
+
+    def export(self, name, window, max_lost):
+        """Export one rectangular selection as a two-HDU FITS byte string.
+
+        The primary HDU keeps the source bit depth and scaling and contains
+        original raw values; non-valid positions use the selected ``BLANK``.
+        The ``QUALITY`` extension stores 0/1/2/3 per pixel.  Raises
+        :class:`FitsError` for invalid parameters or when the number of
+        pixels in collection-missing/unreadable tiles exceeds ``max_lost``.
+        """
+        exposure = self._exposures.get(name)
+        if exposure is None:
+            raise FitsError(f"unknown exposure {name!r}")
+
+        try:
+            x, y, width, height = window
+        except (TypeError, ValueError) as error:
+            raise FitsError("window must be (x, y, width, height)") from error
+        if not all(_is_strict_int(value) for value in (x, y, width, height)):
+            raise FitsError("window coordinates must be integers")
+        if width <= 0 or height <= 0 or width * height > MAX_EXPORT_PIXELS:
+            raise FitsError("window must be positive and contain at most 4096 pixels")
+        if x < 0 or y < 0 or x + width > exposure.width or y + height > exposure.height:
+            raise FitsError("window must be fully inside the exposure")
+        if not _is_strict_int(max_lost) or not 0 <= max_lost <= width * height:
+            raise FitsError("max_lost must be an integer from zero to the pixel count")
+
+        quality = bytearray(width * height)
+        main_raw = [0] * (width * height)
+        valid_raw_values = set()
+        tile_cache = {}
+        lost_pixels = 0
+
+        for row in range(height):
+            absolute_y = y + row
+            ty = absolute_y // TILE_PIXEL_SIZE
+            local_y = absolute_y - ty * TILE_PIXEL_SIZE
+            for column in range(width):
+                absolute_x = x + column
+                tx = absolute_x // TILE_PIXEL_SIZE
+                local_x = absolute_x - tx * TILE_PIXEL_SIZE
+                index = row * width + column
+                tile_key = (tx, ty)
+                if tile_key not in tile_cache:
+                    entry = self._directory.tile_map[(name, tx, ty)]
+                    tile_cache[tile_key] = self._load_tile(entry, exposure)
+                status, raw_values = tile_cache[tile_key]
+
+                if status == TILE_MISSING:
+                    quality[index] = QUALITY_MISSING
+                    lost_pixels += 1
+                elif status == TILE_UNREADABLE:
+                    quality[index] = QUALITY_UNREADABLE
+                    lost_pixels += 1
+                else:
+                    tile_width, _ = _tile_actual_size(exposure, tx, ty)
+                    local_index = local_y * tile_width + local_x
+                    raw_value = raw_values[local_index]
+                    if exposure.blank is not None and raw_value == exposure.blank:
+                        quality[index] = QUALITY_BLANK
+                        main_raw[index] = exposure.blank
+                    else:
+                        quality[index] = QUALITY_VALID
+                        main_raw[index] = raw_value
+                        valid_raw_values.add(raw_value)
+
+        if lost_pixels > max_lost:
+            raise FitsError(
+                f"selection has {lost_pixels} unavailable tile pixels, "
+                f"exceeding max_lost={max_lost}")
+
+        if exposure.blank is not None:
+            blank_value = exposure.blank
+        else:
+            blank_value = _choose_unused_blank(exposure.depth, valid_raw_values)
+
+        for index, quality_value in enumerate(quality):
+            if quality_value in (QUALITY_MISSING, QUALITY_UNREADABLE):
+                main_raw[index] = blank_value
+            elif quality_value == QUALITY_BLANK:
+                # The source BLANK code is the volume's BLANK code.
+                main_raw[index] = exposure.blank if exposure.blank is not None else blank_value
+
+        main_payload = struct.pack(
+            ">" + str(width * height) + ("h" if exposure.depth == 16 else "i"),
+            *main_raw)
+        quality_payload = struct.pack(
+            ">" + str(width * height) + "h", *quality)
+
+        primary_hdu = _build_volume_fits_hdu(
+            first=True, name=None, width=width, height=height,
+            depth=exposure.depth, payload=main_payload,
+            extra_cards=(
+                ("BSCALE", exposure.scale_text),
+                ("BZERO", exposure.zero_text),
+                ("BLANK", str(blank_value)),
+            ))
+        quality_hdu = _build_volume_fits_hdu(
+            first=False, name="QUALITY", width=width, height=height,
+            depth=16, payload=quality_payload, extra_cards=())
+        return primary_hdu + quality_hdu
+
+
+def _choose_unused_blank(depth, valid_values):
+    low = -(1 << (depth - 1))
+    high = (1 << (depth - 1)) - 1
+    for candidate in (low, high):
+        if candidate not in valid_values:
+            return candidate
+    for candidate in range(low, high + 1):
+        if candidate not in valid_values:
+            return candidate
+    raise FitsError("cannot choose a non-conflicting BLANK value")
+
+
+def _fits_card(key, value):
+    card = f"{key:<8}= {value}".encode("ascii")
+    if len(card) > BLOCK:
+        raise FitsError("FITS card is too long")
+    return card.ljust(80)
+
+
+def _fits_string_card(key, value):
+    escaped = value.replace("'", "''")
+    return _fits_card(key, "'" + escaped + "'")
+
+
+def _build_volume_fits_hdu(*, first, name, width, height, depth, payload,
+                           extra_cards):
+    data_size = width * height * (depth // 8)
+    if len(payload) != data_size:
+        raise FitsError("internal FITS payload size error")
+    padding = b"\x00" * (-data_size % BLOCK)
+    padded_data = payload + padding
+    datasum = _datasum_checksum(padded_data)
+
+    cards = []
+    if first:
+        cards.append(_fits_card("SIMPLE", "T"))
+        cards.append(_fits_card("EXTEND", "T"))
+    else:
+        cards.append(_fits_card("XTENSION", "'IMAGE'"))
+        cards.append(_fits_card("PCOUNT", 0))
+        cards.append(_fits_card("GCOUNT", 1))
+        if name is not None:
+            cards.append(_fits_string_card("EXTNAME", name))
+
+    cards.append(_fits_card("BITPIX", depth))
+    cards.append(_fits_card("NAXIS", 2))
+    cards.append(_fits_card("NAXIS1", width))
+    cards.append(_fits_card("NAXIS2", height))
+    for key, value in extra_cards:
+        cards.append(_fits_card(key, value))
+    cards.append(_fits_card("DATASUM", str(datasum)))
+    cards.append(b"END".ljust(80))
+
+    header = b"".join(cards)
+    header = header.ljust(((len(header) + BLOCK - 1) // BLOCK) * BLOCK)
+    return header + padded_data
