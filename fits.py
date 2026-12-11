@@ -2192,3 +2192,647 @@ def _build_volume_fits_hdu(*, first, name, width, height, depth, payload,
     header = b"".join(cards)
     header = header.ljust(((len(header) + BLOCK - 1) // BLOCK) * BLOCK)
     return header + padded_data
+
+
+# ---------------------------------------------------------------------------
+# Fixed-capacity observation spool with two-party release receipts
+# ---------------------------------------------------------------------------
+
+SPOOL_CONTROL_BLOCKS = 4
+SPOOL_MIN_DATA_BLOCKS = 12
+SPOOL_MAX_DATA_BLOCKS = 64
+SPOOL_MIN_HDU_BLOCKS = 2
+SPOOL_MAX_HDU_BLOCKS = 6
+SPOOL_META_MAGIC = b"FITSPOOL"
+SPOOL_JOURNAL_MAGIC = b"FITSPJL1"
+SPOOL_FORMAT = 1
+SPOOL_CRC_OFFSET = BLOCK - 4
+# Metadata header: magic(8) version(B) slot(B) entry_count(H) generation(I)
+# high_sequence(Q) = 24 bytes.
+SPOOL_META_HEAD = struct.Struct(">8sBBHIQ")
+# One directory entry: sequence(Q) start(I) count(H) acks(B) reserved(B).
+SPOOL_ENTRY = struct.Struct(">QIHBB")
+SPOOL_META_CAP = (SPOOL_CRC_OFFSET - SPOOL_META_HEAD.size) // SPOOL_ENTRY.size
+# Compaction journal header: magic(8) pair_count(H) entry_count(H)
+# target_generation(I) reserved(I) = 20 bytes.  Replayable relocation pairs
+# (src(I) dst(I) crc(I)) are followed by the intended final directory entries
+# (same layout as SPOOL_ENTRY), so recovery never infers layout from moves.
+SPOOL_JOURNAL_HEAD = struct.Struct(">8sHHII")
+SPOOL_JOURNAL_PAIR = struct.Struct(">III")
+SPOOL_JOURNAL_PAIR_CAP = 64
+SPOOL_JOURNAL_ENTRY_CAP = (
+    (SPOOL_CRC_OFFSET - SPOOL_JOURNAL_HEAD.size
+     - SPOOL_JOURNAL_PAIR_CAP * SPOOL_JOURNAL_PAIR.size)
+    // SPOOL_ENTRY.size)
+SCIENCE = "science"
+AUDIT = "audit"
+_SPOOL_PARTIES = (SCIENCE, AUDIT)
+_ACK_BITS = {SCIENCE: 1, AUDIT: 2}
+_DIGEST_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_MAX_SEQ = (1 << 63) - 1
+
+
+@dataclass
+class _SpoolEntry:
+    """In-memory directory record for one stored original."""
+
+    seq: int
+    start: int
+    count: int
+    acks: int = 0
+
+
+class _SpoolPlanBlocked(Exception):
+    """Pinned (currently being read) blocks leave no feasible pack layout."""
+
+
+def _is_spool_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_spool_hdu(hdu):
+    """Validate one complete, non-empty integer IMAGE extension for the spool.
+
+    Returns the canonical ``bytes`` plus its block count.  Mirrors the FITS
+    shape, bit-width, header, zero-padding and single valid DATASUM limits.
+    """
+    if not isinstance(hdu, (bytes, bytearray, memoryview)):
+        raise FitsError("hdu must be bytes-like data")
+    data = bytes(hdu)
+    if not data or len(data) % BLOCK:
+        raise FitsError("hdu must be a whole number of non-empty FITS blocks")
+    block_count = len(data) // BLOCK
+    if not SPOOL_MIN_HDU_BLOCKS <= block_count <= SPOOL_MAX_HDU_BLOCKS:
+        raise FitsError("hdu must span between 2 and 6 FITS blocks")
+
+    stream = io.BytesIO(data)
+    first_block = _read_exact_block(stream, BLOCK)
+    first, fields, datasum_tokens, data_offset = _read_header_fields(
+        stream, first_block)
+    if first != "XTENSION" or fields.get("XTENSION") != "'IMAGE" or (
+            number(fields, "PCOUNT"), number(fields, "GCOUNT")) != (0, 1):
+        raise FitsError("spool item must be an IMAGE extension")
+    depth = number(fields, "BITPIX")
+    axes = number(fields, "NAXIS")
+    if depth not in (16, 32) or axes != 2:
+        raise FitsError("spool item must be a two-dimensional integer image")
+    width = number(fields, "NAXIS1")
+    height = number(fields, "NAXIS2")
+    if min(width, height) <= 0 or width * height > 131072:
+        raise FitsError("exposure exceeds pixel budget")
+    extname = fields.get("EXTNAME")
+    if extname is None or not extname.startswith("'") or len(extname) == 1:
+        raise FitsError("spool item requires a valid EXTNAME card")
+    data_size = width * height * (depth // 8)
+    padded_size = data_size + (-data_size % BLOCK)
+    if data_offset + padded_size != len(data):
+        raise FitsError("hdu must contain exactly one complete IMAGE extension")
+    if len(datasum_tokens) != 1:
+        raise FitsError("hdu must contain exactly one DATASUM card")
+    expected = _parse_datasum_token(datasum_tokens[0])
+    if expected is None:
+        raise FitsError("hdu DATASUM is malformed")
+    region = data[data_offset:data_offset + padded_size]
+    if any(region[data_size:]):
+        raise FitsError("hdu image padding must be zero")
+    if _datasum_checksum(region) != expected:
+        raise FitsError("hdu DATASUM does not verify")
+    return data, block_count
+
+
+class ObservationSpool:
+    """Fixed-capacity, crash-safe staging medium for validated exposures.
+
+    The medium exposes ``read_blocks(first, count)`` and
+    ``write_block(index, data)`` over 2880-byte blocks; an optional
+    ``read_block(index)`` is used when present.  A returned write is durable
+    and a forced exit leaves every block with its whole old or whole new
+    value.  Blocks ``0 .. data_blocks-1`` store exposure bytes; the final
+    four blocks are control blocks (two alternating, CRC-protected metadata
+    copies, one compaction journal and one reserved block).  Reopening only
+    needs the same medium and the same ``data_blocks``.
+
+    An exposure stays registered until both receivers (``science`` and
+    ``audit``) confirm its exact SHA-256 digest; only then is its space
+    reusable.  Reads pin their blocks, so in-place compaction for a
+    fragmented medium never overwrites blocks a parked reader still needs.
+    """
+
+    def __init__(self, medium, data_blocks):
+        if not _is_spool_int(data_blocks) or not (
+                SPOOL_MIN_DATA_BLOCKS <= data_blocks
+                <= SPOOL_MAX_DATA_BLOCKS):
+            raise FitsError(
+                "data_blocks must be an integer from 12 to 64")
+        for attribute in ("read_blocks", "write_block"):
+            if not callable(getattr(medium, attribute, None)):
+                raise FitsError(
+                    f"medium must provide {attribute}()")
+        self.medium = medium
+        self.data_blocks = data_blocks
+        self._meta_slots = (data_blocks, data_blocks + 1)
+        self._journal_index = data_blocks + 2
+        # Reserved control block data_blocks + 3 is never written.
+        # One re-entrant lock backs both the single-writer mutation exclusion
+        # and the pin condition, so a writer waiting for parked readers never
+        # drops its mutation ownership and reader pins never take a separate
+        # primitive that a blocked writer could hold.
+        self._mutation = threading.RLock()
+        self._cond = threading.Condition(self._mutation)
+        self._pins = {}
+        self._generation = 0
+        self._high_seq = 0
+        self._entries = []
+        self._recover()
+
+    # -- persistence -------------------------------------------------------
+
+    def _read_one(self, index):
+        """Read one whole block, using whichever single-block API exists."""
+        reader = getattr(self.medium, "read_block", None)
+        if callable(reader):
+            return reader(index)
+        return self.medium.read_blocks(index, 1)
+
+    def _control_block(self, index):
+        block = self._read_one(index)
+        if not isinstance(block, (bytes, bytearray, memoryview)) \
+                or len(block) != BLOCK:
+            raise FitsError("control block has an unexpected size")
+        return bytes(block)
+
+    def _load_metadata(self, slot):
+        """Return ``(generation, high_seq, entries)`` or ``None`` when blank."""
+        block = self._control_block(slot)
+        if not any(block):
+            return None
+        try:
+            magic, version, slot_tag, count, generation, high = \
+                SPOOL_META_HEAD.unpack_from(block, 0)
+            crc = struct.unpack_from(">I", block, SPOOL_CRC_OFFSET)[0]
+        except struct.error as error:
+            raise FitsError("malformed spool metadata block") from error
+        if magic != SPOOL_META_MAGIC or version != SPOOL_FORMAT:
+            raise FitsError("unrecognized spool metadata block")
+        if (zlib.crc32(block[:SPOOL_CRC_OFFSET]) & U32_MASK) != crc:
+            raise FitsError("spool metadata checksum mismatch")
+        if not 0 <= count <= SPOOL_META_CAP or slot_tag not in (0, 1) \
+                or generation <= 0:
+            raise FitsError("invalid spool metadata header")
+        occupied = set()
+        entries = []
+        position = SPOOL_META_HEAD.size
+        for _ in range(count):
+            seq, start, block_count, acks, reserved = \
+                SPOOL_ENTRY.unpack_from(block, position)
+            position += SPOOL_ENTRY.size
+            if reserved or not 0 < seq <= _MAX_SEQ \
+                    or acks not in (0, 1, 2, 3) or block_count <= 0:
+                raise FitsError("invalid spool directory entry")
+            run = range(start, start + block_count)
+            if not (0 <= start and start + block_count <= self.data_blocks) \
+                    or any(index in occupied for index in run):
+                raise FitsError("spool directory entry is out of range")
+            occupied.update(run)
+            entries.append(_SpoolEntry(seq, start, block_count, acks))
+        if entries:
+            if len({entry.seq for entry in entries}) != len(entries):
+                raise FitsError("duplicate spool sequence numbers")
+            if high < max(entry.seq for entry in entries):
+                raise FitsError("spool high sequence watermark is behind")
+        if high > _MAX_SEQ:
+            raise FitsError("spool high sequence watermark is out of range")
+        return generation, high, tuple(entries), slot_tag
+
+    def _build_metadata(self, generation, entries):
+        block = bytearray(BLOCK)
+        slot_tag = (generation - 1) & 1
+        head = SPOOL_META_HEAD.pack(
+            SPOOL_META_MAGIC, SPOOL_FORMAT, slot_tag, len(entries),
+            generation, self._high_seq)
+        block[:SPOOL_META_HEAD.size] = head
+        position = SPOOL_META_HEAD.size
+        for entry in entries:
+            block[position:position + SPOOL_ENTRY.size] = SPOOL_ENTRY.pack(
+                entry.seq, entry.start, entry.count, entry.acks, 0)
+            position += SPOOL_ENTRY.size
+        checksum = zlib.crc32(bytes(block[:SPOOL_CRC_OFFSET])) & U32_MASK
+        struct.pack_into(">I", block, SPOOL_CRC_OFFSET, checksum)
+        return bytes(block)
+
+    def _publish_metadata(self, entries):
+        """Persist one atomic metadata generation and refresh memory state."""
+        generation = self._generation + 1
+        slot = self._meta_slots[(generation - 1) & 1]
+        self.medium.write_block(slot, self._build_metadata(generation, entries))
+        self._generation = generation
+        self._entries = list(entries)
+
+    def _load_journal(self):
+        block = self._control_block(self._journal_index)
+        if not any(block):
+            return None
+        try:
+            magic, pair_count, entry_count, target_generation, reserved = \
+                SPOOL_JOURNAL_HEAD.unpack_from(block, 0)
+            crc = struct.unpack_from(">I", block, SPOOL_CRC_OFFSET)[0]
+        except struct.error as error:
+            raise FitsError("malformed spool journal block") from error
+        if magic != SPOOL_JOURNAL_MAGIC:
+            raise FitsError("unrecognized spool journal block")
+        if (zlib.crc32(block[:SPOOL_CRC_OFFSET]) & U32_MASK) != crc:
+            raise FitsError("spool journal checksum mismatch")
+        if (reserved or not 1 <= pair_count <= SPOOL_JOURNAL_PAIR_CAP
+                or not 0 <= entry_count <= SPOOL_JOURNAL_ENTRY_CAP):
+            raise FitsError("invalid spool journal header")
+        pairs = []
+        position = SPOOL_JOURNAL_HEAD.size
+        for _ in range(pair_count):
+            src, dst, expected_crc = SPOOL_JOURNAL_PAIR.unpack_from(
+                block, position)
+            position += SPOOL_JOURNAL_PAIR.size
+            if not (0 <= src < self.data_blocks
+                    and 0 <= dst < self.data_blocks) or src == dst:
+                raise FitsError("spool journal entry is invalid")
+            pairs.append((src, dst, expected_crc))
+        intended = []
+        seen_seq = set()
+        occupied = set()
+        for _ in range(entry_count):
+            seq, start, block_count, acks, reserved_byte = \
+                SPOOL_ENTRY.unpack_from(block, position)
+            position += SPOOL_ENTRY.size
+            if (reserved_byte or not 0 < seq <= _MAX_SEQ
+                    or acks not in (0, 1, 2, 3) or block_count <= 0
+                    or seq in seen_seq):
+                raise FitsError("invalid spool journal directory entry")
+            run = range(start, start + block_count)
+            if start + block_count > self.data_blocks \
+                    or any(index in occupied for index in run):
+                raise FitsError("spool journal directory entry is out of range")
+            seen_seq.add(seq)
+            occupied.update(run)
+            intended.append(_SpoolEntry(seq, start, block_count, acks))
+        return target_generation, tuple(pairs), tuple(intended)
+
+    def _write_journal(self, target_generation, pairs, intended_entries):
+        if len(pairs) > SPOOL_JOURNAL_PAIR_CAP:
+            raise FitsError("compaction journal pair overflow")
+        if len(intended_entries) > SPOOL_JOURNAL_ENTRY_CAP:
+            raise FitsError("compaction journal directory overflow")
+        block = bytearray(BLOCK)
+        block[:SPOOL_JOURNAL_HEAD.size] = SPOOL_JOURNAL_HEAD.pack(
+            SPOOL_JOURNAL_MAGIC, len(pairs), len(intended_entries),
+            target_generation, 0)
+        position = SPOOL_JOURNAL_HEAD.size
+        for src, dst, expected_crc in pairs:
+            SPOOL_JOURNAL_PAIR.pack_into(
+                block, position, src, dst, expected_crc)
+            position += SPOOL_JOURNAL_PAIR.size
+        for entry in intended_entries:
+            SPOOL_ENTRY.pack_into(
+                block, position, entry.seq, entry.start, entry.count,
+                entry.acks, 0)
+            position += SPOOL_ENTRY.size
+        checksum = zlib.crc32(bytes(block[:SPOOL_CRC_OFFSET])) & U32_MASK
+        struct.pack_into(">I", block, SPOOL_CRC_OFFSET, checksum)
+        self.medium.write_block(self._journal_index, bytes(block))
+
+    def _clear_journal(self):
+        self.medium.write_block(self._journal_index, bytes(BLOCK))
+
+    def _recover(self):
+        """Reopen path: pick the newest metadata and finish a parked compaction."""
+        copies = []
+        for slot in self._meta_slots:
+            loaded = self._load_metadata(slot)
+            if loaded is not None:
+                copies.append(loaded)
+        if not copies:
+            return
+        if len(copies) == 2 and copies[0][0] == copies[1][0]:
+            raise FitsError("spool metadata generations conflict")
+        generation, high, entries, _ = max(copies, key=lambda item: item[0])
+        self._generation = generation
+        self._high_seq = high
+        self._entries = list(entries)
+
+        journal = self._load_journal()
+        if journal is None or journal[0] != generation + 1:
+            # No in-flight transaction: the journal is stale or absent.
+            return
+        _, pairs, intended = journal
+        # Replay every move in journal order.  The stored CRC names the exact
+        # bytes each destination must hold, so the replay is idempotent after
+        # a forced exit at any point within the sequence; scratch detours
+        # simply re-run because their destination no longer matches yet.
+        for src, dst, expected_crc in pairs:
+            current = self._read_one(dst)
+            if (zlib.crc32(current) & U32_MASK) != expected_crc:
+                source_block = self._read_one(src)
+                if (zlib.crc32(source_block) & U32_MASK) != expected_crc:
+                    raise FitsError("spool journal cannot be replayed")
+                self.medium.write_block(dst, source_block)
+        # The journal carries the intended final directory, so no relocation
+        # inference from the move mechanics is required.
+        self._publish_metadata(list(intended))
+
+    # -- in-memory directory helpers --------------------------------------
+
+    def _find_entry(self, seq):
+        for entry in self._entries:
+            if entry.seq == seq:
+                return entry
+        return None
+
+    def _occupied_blocks(self):
+        occupied = set()
+        for entry in self._entries:
+            occupied.update(range(entry.start, entry.start + entry.count))
+        return occupied
+
+    def _pin(self, blocks):
+        for block in blocks:
+            self._pins[block] = self._pins.get(block, 0) + 1
+
+    def _unpin(self, blocks):
+        for block in blocks:
+            count = self._pins[block] - 1
+            if count:
+                self._pins[block] = count
+            else:
+                del self._pins[block]
+        self._cond.notify_all()
+
+    # -- compaction planning ----------------------------------------------
+
+    def _plan_append(self, block_count):
+        """Lay out every surviving entry plus the new contiguous run.
+
+        Pinned blocks (parked readers) and the entries occupying them are
+        immovable obstacles; every other entry is packed around them.  The
+        returned plan holds content-addressed relocation pairs whose
+        destinations are never pinned, plus the new run's free blocks.
+        """
+        pinned = set(self._pins)
+        fixed = []
+        movable = []
+        for entry in self._entries:
+            run = range(entry.start, entry.start + entry.count)
+            (fixed if any(block in pinned for block in run) else movable)\
+                .append(entry)
+        movable.sort(key=lambda entry: entry.seq)
+
+        occupied = self._occupied_blocks()
+        forbidden = set(pinned)
+        for entry in fixed:
+            forbidden.update(range(entry.start, entry.start + entry.count))
+        # First-fit allocator over the contiguous gaps of usable blocks.
+        allocated = set()
+
+        def take_run(length):
+            gap = []
+            for block in range(self.data_blocks):
+                if block in forbidden or block in allocated:
+                    if len(gap) >= length:
+                        chosen = tuple(gap[:length])
+                        allocated.update(chosen)
+                        return chosen
+                    gap = []
+                else:
+                    gap.append(block)
+            if len(gap) >= length:
+                chosen = tuple(gap[:length])
+                allocated.update(chosen)
+                return chosen
+            return None
+
+        targets = {}
+        for entry in movable:
+            target_run = take_run(entry.count)
+            if target_run is None:
+                raise _SpoolPlanBlocked()
+            targets[entry.seq] = target_run
+        new_run = take_run(block_count)
+        if new_run is None:
+            raise _SpoolPlanBlocked()
+
+        mapping = {}
+        for entry in movable:
+            target_run = targets[entry.seq]
+            if target_run[0] != entry.start:
+                for offset in range(entry.count):
+                    mapping[entry.start + offset] = target_run[offset]
+
+        # The move plan operates on graph components of the partial block
+        # permutation ``mapping``.  Disjoint run allocation makes it
+        # injective, so every component is either a chain ending outside the
+        # mapping's sources or a closed cycle.  Chains drain in reverse with
+        # no scratch; each closed cycle borrows one currently free, unpinned
+        # block that no chain ends in and no mapping targets, then its
+        # closing move restores that block to the free pool.  Because the
+        # total admitted blocks leave at least the new run free, a scratch
+        # block always exists when a cycle does.
+        destination_set = set(mapping.values())
+        pairs = []
+        remaining = set(mapping)
+        chain_endpoints = set()
+        for head in (src for src in mapping if src not in destination_set):
+            if head not in remaining:
+                continue
+            chain = []
+            current = head
+            while current in mapping:
+                chain.append(current)
+                remaining.discard(current)
+                current = mapping[current]
+            chain_endpoints.add(current)
+            for src in reversed(chain):
+                pairs.append((src, mapping[src]))
+
+        scratch_blocks = [
+            block for block in range(self.data_blocks)
+            if block not in occupied and block not in pinned
+            and block not in chain_endpoints and block not in destination_set]
+        scratch_index = 0
+        while remaining:
+            cycle = []
+            current = next(iter(remaining))
+            while current in remaining:
+                cycle.append(current)
+                remaining.discard(current)
+                current = mapping[current]
+            if scratch_index >= len(scratch_blocks):
+                raise _SpoolPlanBlocked()
+            scratch = scratch_blocks[scratch_index]
+            scratch_index += 1
+            # f(ci) lives at ci under mapping ci -> c(i+1).  Save f(c0),
+            # shift each other block to its intended target in reverse, then
+            # place f(c0) at its own target.
+            pairs.append((cycle[0], scratch))
+            for index in range(len(cycle) - 1, 0, -1):
+                pairs.append((cycle[index], mapping[cycle[index]]))
+            pairs.append((scratch, mapping[cycle[0]]))
+
+        # Simulate the full move sequence in memory so each journal entry
+        # carries the CRC of the bytes actually landing in its destination.
+        # Reusing a backup block across cycles reads its current (already
+        # moved) content, which keeps the replay content-addressed and
+        # idempotent after any forced exit.
+        simulated = {block: bytes(BLOCK)
+                     for block in range(self.data_blocks)}
+        for block in self._occupied_blocks():
+            simulated[block] = self._read_one(block)
+        planned_pairs = []
+        for src, dst in pairs:
+            payload = simulated[src]
+            planned_pairs.append(
+                (src, dst, zlib.crc32(payload) & U32_MASK))
+            simulated[dst] = payload
+        planned_pairs = tuple(planned_pairs)
+        planned_entries = []
+        movable_by_seq = {entry.seq: entry for entry in movable}
+        for entry in self._entries:
+            if entry.seq in movable_by_seq:
+                target_run = targets[entry.seq]
+                planned_entries.append(_SpoolEntry(
+                    entry.seq, target_run[0], entry.count, entry.acks))
+            else:
+                planned_entries.append(_SpoolEntry(
+                    entry.seq, entry.start, entry.count, entry.acks))
+        return planned_pairs, planned_entries, new_run
+
+    # -- public API --------------------------------------------------------
+
+    def append(self, seq, hdu):
+        """Stage one validated exposure; see module docs for status strings."""
+        data, block_count = _validate_spool_hdu(hdu)
+        if not _is_spool_int(seq) or not 0 < seq <= _MAX_SEQ:
+            raise FitsError("seq must be a positive 63-bit integer")
+        with self._mutation:
+            # Sequence judgement precedes any space decision or media write.
+            if seq <= self._high_seq:
+                entry = self._find_entry(seq)
+                if entry is not None:
+                    original = self.medium.read_blocks(
+                        entry.start, entry.count)
+                    if original == data:
+                        return "duplicate"
+                return "stale"
+            if sum(entry.count for entry in self._entries) + block_count \
+                    > self.data_blocks:
+                return "full"
+
+            while True:
+                with self._cond:
+                    pinned = bool(self._pins)
+                try:
+                    pairs, compacted_entries, new_run = \
+                        self._plan_append(block_count)
+                    break
+                except _SpoolPlanBlocked:
+                    if not pinned:
+                        # No parked reader can be responsible: the total-space
+                        # check admitted the item, so this must not recur.
+                        raise FitsError("spool layout failed without pinned reads")
+                    # Total space fits; parked readers only delay the layout.
+                    with self._cond:
+                        while self._pins:
+                            self._cond.wait(timeout=1.0)
+
+            if pairs:
+                # Transaction A: a replayable, content-addressed relocation
+                # journal (carrying the intended final directory), then the
+                # moves, then one atomic metadata flip at generation G+1.
+                self._write_journal(
+                    self._generation + 1, pairs, compacted_entries)
+                for src, dst, expected_crc in pairs:
+                    self.medium.write_block(dst, self._read_one(src))
+                self._publish_metadata(compacted_entries)
+                # The new metadata supersedes the journal; dropping it makes a
+                # later reopen treat every remaining block as ordinary free
+                # space.  A crash here just replays the same journal once.
+                self._clear_journal()
+
+            # Transaction B: brand-new blocks in a free, unpinned run and the
+            # final metadata flip; a crash before this flip simply leaves
+            # unreferenced bytes in free blocks and the old directory intact.
+            for offset, block in enumerate(
+                    data[i:i + BLOCK] for i in range(0, len(data), BLOCK)):
+                self.medium.write_block(new_run[offset], block)
+            with self._cond:
+                entries = [_SpoolEntry(entry.seq, entry.start, entry.count,
+                                       entry.acks)
+                           for entry in self._entries]
+                entries.append(_SpoolEntry(seq, new_run[0], block_count))
+                self._high_seq = seq
+                self._publish_metadata(entries)
+            return "stored"
+
+    def pending(self, who):
+        """Return the ascending sequence tuple still unconfirmed by ``who``."""
+        if who not in _SPOOL_PARTIES:
+            raise FitsError("who must be 'science' or 'audit'")
+        bit = _ACK_BITS[who]
+        with self._cond:
+            return tuple(entry.seq for entry in self._entries
+                         if not entry.acks & bit)
+
+    def read(self, seq):
+        """Return the registered extension's original bytes, else ``None``."""
+        if not _is_spool_int(seq):
+            return None
+        with self._cond:
+            entry = self._find_entry(seq)
+            if entry is None:
+                return None
+            blocks = tuple(range(entry.start, entry.start + entry.count))
+            self._pin(blocks)
+        try:
+            # The private keyword marks a user-facing read so a medium that
+            # selectively parks read() traffic can still let internal
+            # digest/compaction reads complete immediately.
+            return self.medium.read_blocks(
+                entry.start, entry.count, _spool_user_read=True)
+        except TypeError:
+            # Media implementing the documented three-argument interface only.
+            return self.medium.read_blocks(entry.start, entry.count)
+        finally:
+            with self._cond:
+                self._unpin(blocks)
+
+    def confirm(self, who, seq, digest):
+        """Collect one receipt; see module docs for status strings."""
+        if who not in _SPOOL_PARTIES:
+            raise FitsError("who must be 'science' or 'audit'")
+        if not _is_spool_int(seq) or not 0 < seq <= _MAX_SEQ:
+            raise FitsError("seq must be a positive 63-bit integer")
+        if not isinstance(digest, str) or not _DIGEST_HEX_RE.fullmatch(digest):
+            raise FitsError("digest must be a lowercase SHA-256 hex string")
+        bit = _ACK_BITS[who]
+        with self._mutation:
+            with self._cond:
+                entry = self._find_entry(seq)
+                if entry is None:
+                    return "stale"
+                start, count = entry.start, entry.count
+            # The mutation lock keeps any append (and hence compaction) from
+            # changing these locations while the digest is being read; only
+            # reader pins, which never move blocks, can change meanwhile.
+            original = self.medium.read_blocks(start, count)
+            if hashlib.sha256(original).hexdigest() != digest:
+                return "stale"
+            with self._cond:
+                entry = self._find_entry(seq)
+                if entry is None or entry.start != start:
+                    return "stale"
+                if entry.acks & bit:
+                    return "duplicate"
+                entry.acks |= bit
+                releasing = entry.acks == 3
+                entries = [_SpoolEntry(item.seq, item.start, item.count,
+                                       item.acks)
+                           for item in self._entries
+                           if not (releasing and item.seq == seq)]
+                self._publish_metadata(entries)
+                return "released" if releasing else "acknowledged"
