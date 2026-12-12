@@ -2836,3 +2836,543 @@ class ObservationSpool:
                            if not (releasing and item.seq == seq)]
                 self._publish_metadata(entries)
                 return "released" if releasing else "acknowledged"
+
+# ---------------------------------------------------------------------------
+# Scratch-backed guiding windows from one-shot exposure deliveries
+# ---------------------------------------------------------------------------
+#
+# Every frame arrives once and sequentially; its bytes may not be requested
+# again.  A target window must come from one accepted exposure, and an exposure
+# can serve at most ``quota`` targets.  Frames are judged in input order, and a
+# frame's verdict is reported before the next frame's first read.  Delivered
+# windows are small, self-contained primary HDUs carrying the source bit depth,
+# exact physical values, ``BLANK`` semantics and their own valid ``DATASUM``.
+#
+# Temporary storage is the caller's scratch file only.  Frames are streamed,
+# never retained whole and never re-read.  Only the part of each accepted frame
+# inside the targets' shared 256x128 rectangle is buffered in scratch (at most
+# 256x128 raw samples), and each delivery copies its samples straight from that
+# blob.  The file's peak length is therefore the sum of the accepted rectangle
+# blobs — at most 8 * 256 * 128 * 4 bytes = 1 MiB, below the 1536 KiB cap.
+# Rejected frames contribute nothing, and a failed frame's partial blob is
+# truncated away before the next frame starts.
+
+GUIDE_MAX_FRAMES = 8
+GUIDE_MAX_TARGETS = 24
+GUIDE_MAX_QUOTA = 4
+GUIDE_MAX_WINDOW = 64
+GUIDE_RECTANGLE = (256, 128)
+GUIDE_MAX_PIXELS = 131072
+GUIDE_ID_LIMIT = 1 << 31
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+GUIDE_CHUNK = 4096
+U32_MASK = 0xFFFFFFFF
+
+
+class _GuideReject(Exception):
+    """Structural or integrity fault that invalidates exactly one frame."""
+
+
+@dataclass(frozen=True)
+class _GuideMeta:
+    width: int
+    height: int
+    depth: int
+    blank: int | None
+    scale_text: str
+    zero_text: str
+
+
+def _guide_strict_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return int(value)
+
+
+def _guide_metadata(frames, targets):
+    """Validate all metadata without touching input or invoking callbacks."""
+    try:
+        frame_items = list(frames)
+        target_items = list(targets)
+    except TypeError:
+        raise FitsError("frames and targets must be iterables") from None
+    if not 1 <= len(frame_items) <= GUIDE_MAX_FRAMES:
+        raise FitsError("frames must hold between 1 and 8 items")
+    if not 1 <= len(target_items) <= GUIDE_MAX_TARGETS:
+        raise FitsError("targets must hold between 1 and 24 items")
+
+    checked_frames = []
+    frame_ids = set()
+    for item in frame_items:
+        if not isinstance(item, (tuple, list)) or len(item) != 5:
+            raise FitsError(
+                "a frame must be (id, left, top, quota, source)")
+        frame_id, left, top, quota, source = item
+        frame_id = _guide_strict_int(frame_id)
+        left = _guide_strict_int(left)
+        top = _guide_strict_int(top)
+        quota = _guide_strict_int(quota)
+        if frame_id is None or not 0 < frame_id < GUIDE_ID_LIMIT:
+            raise FitsError("frame id must be a positive 31-bit integer")
+        if left is None or not INT32_MIN <= left <= INT32_MAX:
+            raise FitsError("frame left must be a signed 32-bit integer")
+        if top is None or not INT32_MIN <= top <= INT32_MAX:
+            raise FitsError("frame top must be a signed 32-bit integer")
+        if quota is None or not 1 <= quota <= GUIDE_MAX_QUOTA:
+            raise FitsError("frame quota must be between 1 and 4")
+        if frame_id in frame_ids:
+            raise FitsError("frame ids must be unique")
+        frame_ids.add(frame_id)
+        checked_frames.append((frame_id, left, top, quota, source))
+
+    checked_targets = []
+    target_ids = set()
+    for item in target_items:
+        if not isinstance(item, (tuple, list)) or len(item) != 5:
+            raise FitsError(
+                "a target must be (id, x, y, width, height)")
+        target_id, x, y, width, height = item
+        target_id = _guide_strict_int(target_id)
+        x = _guide_strict_int(x)
+        y = _guide_strict_int(y)
+        width = _guide_strict_int(width)
+        height = _guide_strict_int(height)
+        if target_id is None or not 0 < target_id < GUIDE_ID_LIMIT:
+            raise FitsError("target id must be a positive 31-bit integer")
+        if target_id in target_ids:
+            raise FitsError("target ids must be unique")
+        target_ids.add(target_id)
+        if x is None or not INT32_MIN <= x <= INT32_MAX:
+            raise FitsError("target x must be a signed 32-bit integer")
+        if y is None or not INT32_MIN <= y <= INT32_MAX:
+            raise FitsError("target y must be a signed 32-bit integer")
+        if width is None or not 1 <= width <= GUIDE_MAX_WINDOW:
+            raise FitsError("target width must be between 1 and 64")
+        if height is None or not 1 <= height <= GUIDE_MAX_WINDOW:
+            raise FitsError("target height must be between 1 and 64")
+        checked_targets.append((target_id, x, y, width, height))
+
+    # The targets share one 256x128 rectangle somewhere on the signed grid.
+    left_edge = min(x for _id, x, _y, _w, _h in checked_targets)
+    top_edge = min(y for _id, _x, y, _w, _h in checked_targets)
+    right_edge = max(x + width for _id, x, _y, width, _h in checked_targets)
+    bottom_edge = max(y + height for _id, _x, y, _w, height in checked_targets)
+    if right_edge - left_edge > GUIDE_RECTANGLE[0] \
+            or bottom_edge - top_edge > GUIDE_RECTANGLE[1]:
+        raise FitsError("all targets must fit in one 256x128 rectangle")
+    return checked_frames, checked_targets, (
+        left_edge, top_edge, right_edge - left_edge, bottom_edge - top_edge)
+
+
+def _guide_check_interfaces(scratch, sources):
+    """Reject unusable scratch or sources before any input byte is read."""
+    for method in ("read", "write", "seek", "tell", "truncate"):
+        if not callable(getattr(scratch, method, None)):
+            raise FitsError(f"scratch must support {method}")
+    for source in sources:
+        if not callable(getattr(source, "read", None)):
+            raise FitsError("frame source must support sequential read")
+
+
+def _guide_read_exact(source, size):
+    """Read ``size`` bytes across short non-empty chunks."""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = source.read(size - len(buf))
+        if not chunk:
+            break
+        if not isinstance(chunk, (bytes, bytearray, memoryview)):
+            raise _GuideReject("source.read must return bytes")
+        buf.extend(chunk)
+    if len(buf) != size:
+        raise _GuideReject("truncated FITS frame")
+    return bytes(buf)
+
+
+def _guide_parse_header(source, block):
+    """Parse a primary header like ``header`` while collecting DATASUM cards."""
+    fields = {}
+    datasum_tokens = []
+    try:
+        first = block[:8].decode("ascii").rstrip()
+        for span in range(16):
+            for pos in range(CARDS):
+                card = block[pos * 80:(pos + 1) * 80].decode("ascii")
+                key = card[:8].rstrip()
+                if key == "END":
+                    return first, fields, tuple(datasum_tokens)
+                if key == "DATASUM":
+                    datasum_tokens.append(card[10:].strip())
+                if key in STRUCTURAL:
+                    if key in fields or card[8:10] != "= ":
+                        raise _GuideReject(f"invalid or repeated {key} card")
+                    text = card[10:].strip()
+                    if text.startswith("'"):
+                        match = re.fullmatch(r"'((?:[^']|'')*)'\s*(?:/.*)?", text)
+                        if not match:
+                            raise _GuideReject(f"invalid string in {key}")
+                        fields[key] = "'" + match[1].replace("''", "'").rstrip()
+                    else:
+                        fields[key] = text.split("/", 1)[0].strip()
+            if span < 15:
+                block = _guide_read_exact(source, BLOCK)
+    except UnicodeError:
+        raise _GuideReject("non-ASCII FITS header") from None
+    raise _GuideReject("header exceeds 16 FITS blocks")
+
+
+def _guide_describe(first, fields, datasum_tokens):
+    """Apply the exposure profile; return meta, sizes and expected DATASUM."""
+    if first != "SIMPLE" or fields.get("SIMPLE") != "T" or \
+            fields.get("GROUPS", "F") != "F":
+        raise _GuideReject("expected simple FITS primary HDU")
+    try:
+        depth = number(fields, "BITPIX")
+        axes = number(fields, "NAXIS")
+        if depth not in (16, 32) or axes not in (0, 2):
+            raise _GuideReject("expected empty or two-dimensional image")
+        if axes == 0:
+            raise _GuideReject("primary HDU must not be empty")
+        width = number(fields, "NAXIS1")
+        height = number(fields, "NAXIS2")
+        if min(width, height) <= 0 or width * height > GUIDE_MAX_PIXELS:
+            raise _GuideReject("exposure exceeds pixel budget")
+        blank = number(fields, "BLANK") if "BLANK" in fields else None
+        if blank is not None and not -(1 << (depth - 1)) <= blank < (1 << (depth - 1)):
+            raise _GuideReject("BLANK outside integer representation")
+        number(fields, "BSCALE", "1", integral=False)
+        number(fields, "BZERO", "0", integral=False)
+        name_token = fields.get("EXTNAME", "'PRIMARY'")
+        if not name_token.startswith("'") or len(name_token) == 1:
+            raise _GuideReject("invalid EXTNAME")
+    except FitsError as error:
+        raise _GuideReject(str(error)) from None
+    if len(datasum_tokens) != 1:
+        raise _GuideReject("exactly one DATASUM is required")
+    expected = _parse_datasum_token(datasum_tokens[0])
+    if expected is None:
+        raise _GuideReject("DATASUM is malformed")
+    data_size = width * height * (depth // 8)
+    padded_size = data_size + (-data_size % BLOCK)
+    meta = _GuideMeta(width, height, depth, blank,
+                      fields.get("BSCALE", "1"), fields.get("BZERO", "0"))
+    return meta, data_size, padded_size, expected
+
+
+def _guide_checksum_add(total, carry, data):
+    """Fold a chunk into a running 32-bit ones'-complement sum."""
+    buf = carry + data if carry else data
+    aligned = len(buf) & ~3
+    if aligned:
+        total += _datasum_checksum(buf[:aligned])
+    return total, buf[aligned:]
+
+
+def _guide_check_tail(source):
+    """The source must end exactly after its primary HDU."""
+    chunk = source.read(BLOCK)
+    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+        raise _GuideReject("source.read must return bytes")
+    if chunk:
+        raise _GuideReject("trailing bytes after the primary HDU")
+
+
+def _guide_stream_frame(source, scratch, base, left, top, rectangle):
+    """Stream one frame and buffer its overlap with the target rectangle.
+
+    The whole data area and zero padding are checksummed incrementally.  Only
+    the rows and columns that fall inside the shared target rectangle are
+    written to scratch, one row at a time.  Returns ``(meta, origin,
+    blob_size, blob_row)``; ``origin`` is ``(x, y, width, height)`` in world
+    coordinates, or ``None`` when the frame does not reach the rectangle.
+    Raises ``_GuideReject`` for a bad frame.
+    """
+    block = _guide_read_exact(source, BLOCK)
+    first, fields, datasum_tokens = _guide_parse_header(source, block)
+    meta, data_size, padded_size, expected = _guide_describe(
+        first, fields, datasum_tokens)
+
+    unit = meta.depth // 8
+    width, height = meta.width, meta.height
+    # Canvas overlap in frame coordinates, clipped to the frame.
+    rx, ry, rw, rh = rectangle
+    fx0 = max(0, rx - left)
+    fx1 = min(width, rx + rw - left)
+    fy0 = max(0, ry - top)
+    fy1 = min(height, ry + rh - top)
+    if fx1 <= fx0 or fy1 <= fy0:
+        origin = None
+    else:
+        origin = (left + fx0, top + fy0, fx1 - fx0, fy1 - fy0)
+    slice_off = fx0 * unit
+    blob_row = (fx1 - fx0) * unit
+    row_bytes = width * unit
+
+    total = 0
+    carry = b""
+    position = base
+    for row in range(height):
+        start = 0
+        captured = bytearray()
+        while start < row_bytes:
+            count = min(GUIDE_CHUNK, row_bytes - start)
+            chunk = _guide_read_exact(source, count)
+            total, carry = _guide_checksum_add(total, carry, chunk)
+            if fy0 <= row < fy1 and blob_row:
+                low = max(start, slice_off)
+                high = min(start + count, slice_off + blob_row)
+                if low < high:
+                    captured.extend(chunk[low - start:high - start])
+            start += count
+        if captured:
+            scratch.seek(position)
+            scratch.write(captured)
+            position += len(captured)
+    if padded_size > data_size:
+        pad = _guide_read_exact(source, padded_size - data_size)
+        if any(pad):
+            raise _GuideReject("nonzero FITS image padding")
+        total, carry = _guide_checksum_add(total, carry, pad)
+    if carry:
+        raise _GuideReject("misaligned FITS data area")
+    total %= 1 << 64
+    while total >> 32:
+        total = (total & U32_MASK) + (total >> 32)
+    if total & U32_MASK != expected:
+        raise _GuideReject("DATASUM mismatch")
+    _guide_check_tail(source)
+    return meta, origin, position - base, blob_row
+
+
+def _guide_scratch_read(scratch, position, size):
+    scratch.seek(position)
+    data = scratch.read(size)
+    if not isinstance(data, (bytes, bytearray)) or len(data) != size:
+        raise FitsError("scratch returned a short read")
+    return bytes(data)
+
+
+def _guide_window_raw(scratch, base, blob_row, origin, window, unit):
+    """Copy a target window's raw samples out of its frame's scratch blob."""
+    ox, oy, _ow, _oh = origin
+    x, y, width, height = window
+    parts = bytearray()
+    column = (x - ox) * unit
+    for row in range(height):
+        offset = base + ((y - oy + row) * blob_row + column)
+        parts.extend(_guide_scratch_read(scratch, offset, width * unit))
+    return bytes(parts)
+
+
+def _guide_covers(origin, window):
+    ox, oy, ow, oh = origin
+    x, y, width, height = window
+    return (ox <= x and oy <= y
+            and x + width <= ox + ow and y + height <= oy + oh)
+
+
+def _guide_window_has_blank(scratch, base, blob_row, origin, window, meta):
+    """Whether any pixel in one target window equals the frame's BLANK."""
+    if meta.blank is None:
+        return False
+    ox, oy, _ow, _oh = origin
+    x, y, width, height = window
+    unit = meta.depth // 8
+    code = ">" + str(width) + ("h" if unit == 2 else "i")
+    column = (x - ox) * unit
+    for row in range(height):
+        offset = base + ((y - oy + row) * blob_row + column)
+        raw = _guide_scratch_read(scratch, offset, width * unit)
+        values = struct.unpack(code, raw)
+        if meta.blank in values:
+            return True
+    return False
+
+
+def _guide_assign(candidates, quotas):
+    """Choose target-to-frame pairings with an exact lexicographic optimum.
+
+    Priorities, in order: maximize delivered targets; then prefer the
+    lexicographically greatest coverage vector in target order (delivered
+    first); then, for equal coverage, the lexicographically smallest
+    frame-ordinal vector in target order (earlier frames first).
+
+    This is a min-cost maximum flow on a tiny bipartite graph.  Each target
+    supplies one unit to the frames able to serve it; every frame accepts at
+    most its quota.  One integer cost per target/frame edge encodes all three
+    priorities: a large delivery bonus, a positional presence digit, and a
+    smaller ordinal digit that rewards the earliest frame.  Base arithmetic
+    keeps each digit strictly dominant over everything to its right.
+    """
+    target_count = len(candidates)
+    if target_count == 0:
+        return {}
+    frame_count = len(quotas)
+    source = 0
+    sink = 1 + target_count + frame_count
+    graph = [[] for _ in range(sink + 1)]
+
+    def add_edge(u, v, capacity, cost, tag=None):
+        graph[u].append([v, capacity, cost, len(graph[v]), tag])
+        graph[v].append([u, 0, -cost, len(graph[u]) - 1, None])
+
+    # The objective is maximized and encoded in one integer cost:
+    #   count   * count_scale
+    # + coverage (binary presence vector, weighted from the most significant
+    #   target digit) * ordinal_span
+    # + ordinal reward (frame_count - slot, weighted from the most significant
+    #   target digit)
+    # ``ordinal_span`` exceeds every ordinal reward, so the coverage vector
+    # dominates the ordinal vector; ``count_scale`` exceeds every coverage
+    # value, so the delivered count dominates everything else.
+    ordinal_base = frame_count + 1
+    ordinal_span = ordinal_base ** target_count
+    count_scale = (1 << target_count) * ordinal_span
+    for index in range(target_count):
+        add_edge(source, 1 + index, 1, 0)
+        coverage_digit = 1 << (target_count - 1 - index)
+        ordinal_digit = ordinal_base ** (target_count - 1 - index)
+        for slot in candidates[index]:
+            reward = (count_scale
+                      + coverage_digit * ordinal_span
+                      + (frame_count - slot) * ordinal_digit)
+            add_edge(1 + index, 1 + target_count + slot, 1, -reward, index)
+    for slot, quota in enumerate(quotas):
+        add_edge(1 + target_count + slot, sink, quota, 0)
+
+    # Successive shortest augmenting paths, Bellman-Ford over the residual
+    # graph (negative initial costs; no negative cycles are introduced).
+    while True:
+        distance = [None] * (sink + 1)
+        previous = [None] * (sink + 1)
+        distance[source] = 0
+        for _ in range(sink):
+            changed = False
+            for u in range(sink + 1):
+                if distance[u] is None:
+                    continue
+                for position, edge in enumerate(graph[u]):
+                    v, capacity, cost = edge[0], edge[1], edge[2]
+                    if capacity <= 0:
+                        continue
+                    candidate = distance[u] + cost
+                    if distance[v] is None or candidate < distance[v]:
+                        distance[v] = candidate
+                        previous[v] = (u, position)
+                        changed = True
+            if not changed:
+                break
+        if distance[sink] is None:
+            break
+        node = sink
+        while node != source:
+            u, position = previous[node]
+            edge = graph[u][position]
+            edge[1] -= 1
+            graph[edge[0]][edge[3]][1] += 1
+            node = u
+
+    pairing = {}
+    for node in range(1, 1 + target_count):
+        for edge in graph[node]:
+            if edge[4] is not None and edge[1] == 0:
+                pairing[edge[4]] = edge[0] - 1 - target_count
+    return pairing
+
+
+def _guide_build_delivery(scratch, base, blob_row, origin, meta, window):
+    """Build a complete delivered primary HDU for one target window."""
+    width, height = window[2], window[3]
+    unit = meta.depth // 8
+    raw = _guide_window_raw(scratch, base, blob_row, origin, window, unit)
+    data_size = width * height * (meta.depth // 8)
+    padded = raw + b"\x00" * (-data_size % BLOCK)
+    checksum = _datasum_checksum(padded)
+    del raw
+    cards = [
+        _fits_card("SIMPLE", "T"),
+        _fits_card("BITPIX", meta.depth),
+        _fits_card("NAXIS", 2),
+        _fits_card("NAXIS1", width),
+        _fits_card("NAXIS2", height),
+        _fits_card("BSCALE", meta.scale_text),
+        _fits_card("BZERO", meta.zero_text),
+    ]
+    if meta.blank is not None:
+        cards.append(_fits_card("BLANK", meta.blank))
+    cards.append(_fits_card("DATASUM", checksum))
+    cards.append(b"END".ljust(80))
+    header = b"".join(cards)
+    header = header.ljust(((len(header) + BLOCK - 1) // BLOCK) * BLOCK)
+    return header + padded
+
+
+def guide_windows(frames, targets, scratch, report, deliver):
+    """Deliver the best guiding windows from one-shot exposure streams.
+
+    ``frames`` holds ``(id, left, top, quota, source)`` tuples; ``targets``
+    holds ``(id, x, y, width, height)`` tuples.  Frames are read in order and
+    each is reported exactly once as ``valid`` or ``invalid`` before the next
+    frame is touched.  After all verdicts, ``deliver(target_id, frame_id,
+    data)`` runs once per target in target order; unassigned targets receive
+    ``(None, None)``.  Returns ``None``.
+    """
+    checked_frames, checked_targets, rectangle = _guide_metadata(frames,
+                                                                 targets)
+    sources = [source for _id, _left, _top, _quota, source in checked_frames]
+    _guide_check_interfaces(scratch, sources)
+
+    accepted = []   # ordinal -> (quota, meta, origin, base, blob_row)
+    next_base = scratch.tell()
+    for order, (frame_id, _left, _top, quota, source) in enumerate(
+            checked_frames):
+        left, top = _left, _top
+        base = next_base
+        try:
+            meta, origin, blob_size, blob_row = _guide_stream_frame(
+                source, scratch, base, left, top, rectangle)
+            status = "valid"
+        except Exception:
+            # Only this frame is rejected; the callback still runs exactly once.
+            meta = origin = blob_row = None
+            status = "invalid"
+            try:
+                scratch.truncate(base)
+            except (OSError, ValueError):
+                pass
+        else:
+            accepted.append((order, quota, meta, origin, base, blob_row))
+            next_base = base + blob_size
+        report(frame_id, status)
+
+    # Eligibility in world coordinates: fully covered and blank-free.
+    candidates = [[] for _ in checked_targets]
+    for target_index, (_target_id, x, y, width, height) in enumerate(
+            checked_targets):
+        window = (x, y, width, height)
+        for slot, (_order, _quota, meta, origin, base, blob_row) in \
+                enumerate(accepted):
+            if origin is None or not _guide_covers(origin, window):
+                continue
+            if _guide_window_has_blank(
+                    scratch, base, blob_row, origin, window, meta):
+                continue
+            candidates[target_index].append(slot)
+
+    quotas = [quota for _order, quota, _meta, _origin, _base, _row in accepted]
+    acting = _guide_assign(candidates, list(quotas))
+
+    for target_index, (target_id, _x, _y, _width, _height) in enumerate(
+            checked_targets):
+        window = checked_targets[target_index][1:]
+        slot = acting.get(target_index)
+        if slot is None:
+            deliver(target_id, None, None)
+            continue
+        order, _quota, meta, origin, base, blob_row = accepted[slot]
+        frame_id = checked_frames[order][0]
+        data = _guide_build_delivery(
+            scratch, base, blob_row, origin, meta, window)
+        deliver(target_id, frame_id, data)
+    return None
